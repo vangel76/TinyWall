@@ -1176,13 +1176,16 @@ namespace pylorak.TinyWall
 
         private static void GetCompressedUpdate(UpdateModule module, WaitCallback installMethod)
         {
+            // A tampered descriptor must not be able to point us at an arbitrary host.
+            var updateUrl = UpdateChecker.ValidateModuleUrl(module.UpdateURL);
+
             string tmpCompressedPath = Path.GetTempFileName();
             string tmpFile = Path.GetTempFileName();
             try
             {
                 using (var downloader = new WebClient())
                 {
-                    downloader.DownloadFile(module.UpdateURL, tmpCompressedPath);
+                    downloader.DownloadFile(updateUrl, tmpCompressedPath);
                 }
                 Utils.DecompressDeflate(tmpCompressedPath, tmpFile);
 

@@ -29,27 +29,72 @@ namespace pylorak.Windows.WFP
             sb.Length = 0;
             if (isIpV6)
             {
-                const int IPV6_BYTELEN = 16;
+                // RFC 5952 canonical form. Callers compare the result against literals
+                // such as "::1" (see auto-learn loopback filtering), so a non-canonical
+                // rendering here silently breaks those comparisons.
+                const int IPV6_GROUPS = 8;
                 unsafe
                 {
-                    for (int i = 0; i < IPV6_BYTELEN; i += 2)
+                    ushort* groups = stackalloc ushort[IPV6_GROUPS];
+                    for (int i = 0; i < IPV6_GROUPS; ++i)
+                        groups[i] = (ushort)((addr.AddrV6[i * 2] << 8) | addr.AddrV6[i * 2 + 1]);
+
+                    // Find the leftmost longest run of zero groups.
+                    int bestStart = -1, bestLen = 0, curStart = -1, curLen = 0;
+                    for (int i = 0; i < IPV6_GROUPS; ++i)
                     {
-                        byte b1 = addr.AddrV6[i];
-                        byte b0 = addr.AddrV6[i + 1];
-                        if (
-                            (b1 == 0)
-                            && (b0 == 0)
-                            )
+                        if (groups[i] == 0)
                         {
-                            sb.Append('0');
+                            if (curStart < 0)
+                            {
+                                curStart = i;
+                                curLen = 0;
+                            }
+                            ++curLen;
+                            if (curLen > bestLen)
+                            {
+                                bestStart = curStart;
+                                bestLen = curLen;
+                            }
                         }
                         else
                         {
-                            ToHex(b1, sb);
-                            ToHex(b0, sb);
+                            curStart = -1;
+                            curLen = 0;
                         }
-                        if (i != IPV6_BYTELEN - 2)
-                            sb.Append(':');
+                    }
+
+                    // "::" may only replace two or more groups.
+                    if (bestLen < 2)
+                    {
+                        bestStart = -1;
+                        bestLen = 0;
+                    }
+
+                    if (bestStart < 0)
+                    {
+                        for (int i = 0; i < IPV6_GROUPS; ++i)
+                        {
+                            if (i != 0)
+                                sb.Append(':');
+                            ToHexGroup(groups[i], sb);
+                        }
+                    }
+                    else
+                    {
+                        for (int i = 0; i < bestStart; ++i)
+                        {
+                            if (i != 0)
+                                sb.Append(':');
+                            ToHexGroup(groups[i], sb);
+                        }
+                        sb.Append("::");
+                        for (int i = bestStart + bestLen; i < IPV6_GROUPS; ++i)
+                        {
+                            if (i != bestStart + bestLen)
+                                sb.Append(':');
+                            ToHexGroup(groups[i], sb);
+                        }
                     }
                 }
             }
@@ -72,12 +117,37 @@ namespace pylorak.Windows.WFP
             return sb.ToString();
         }
 
-        private static void ToHex(byte b, StringBuilder sb)
+        // Lowercase hex, leading zeroes suppressed, as required by RFC 5952.
+        private static void ToHexGroup(ushort group, StringBuilder sb)
         {
-            var n = (byte)(b >> 4);
-            sb.Append((char)(n > 9 ? n - 10 + 'a' : n + '0'));
-            n = (byte)(b & 0x0F);
-            sb.Append((char)(n > 9 ? n - 10 + 'a' : n + '0'));
+            bool started = false;
+            for (int shift = 12; shift >= 0; shift -= 4)
+            {
+                int nibble = (group >> shift) & 0x0F;
+                if (!started)
+                {
+                    if ((nibble == 0) && (shift != 0))
+                        continue;
+                    started = true;
+                }
+                sb.Append((char)(nibble > 9 ? nibble - 10 + 'a' : nibble + '0'));
+            }
+        }
+
+        // The blob carries its own length. Never scan for a terminator, which would
+        // read past the end of the buffer if one is not present.
+        private static string? BlobToString(Interop.FWP_BYTE_BLOB blob)
+        {
+            if ((blob.data == IntPtr.Zero) || (blob.size < 2))
+                return null;
+
+            var str = Marshal.PtrToStringUni(blob.data, (int)(blob.size / 2));
+            if (str is null)
+                return null;
+
+            // WFP counts the terminating null in the blob size for app IDs.
+            int end = str.IndexOf('\0');
+            return (end >= 0) ? str.Substring(0, end) : str;
         }
 
         private const string IntChars = "0123456789";
@@ -122,7 +192,7 @@ namespace pylorak.Windows.WFP
 
             if ((flags & Interop.NetEventHeaderValidField.FWPM_NET_EVENT_FLAG_APP_ID_SET) != 0)
             {
-                appId = Marshal.PtrToStringAuto(nativeEvent.header.appId.data);
+                appId = BlobToString(nativeEvent.header.appId);
             }
             if ((flags & Interop.NetEventHeaderValidField.FWPM_NET_EVENT_FLAG_IP_PROTOCOL_SET) != 0)
             {
@@ -167,7 +237,7 @@ namespace pylorak.Windows.WFP
 
             if ((flags & Interop.NetEventHeaderValidField.FWPM_NET_EVENT_FLAG_APP_ID_SET) != 0)
             {
-                appId = Marshal.PtrToStringAuto(nativeEvent.header.appId.data);
+                appId = BlobToString(nativeEvent.header.appId);
             }
             if ((flags & Interop.NetEventHeaderValidField.FWPM_NET_EVENT_FLAG_IP_PROTOCOL_SET) != 0)
             {
@@ -223,8 +293,16 @@ namespace pylorak.Windows.WFP
     public abstract class NetEventSubscription : IDisposable
     {
         protected readonly NetEventCallback _callback;
-        protected readonly StringBuilder SBuilder = new(40);
-        
+
+        // WFP delivers net events on RPC worker threads and does not guarantee that
+        // callbacks are serialized, so this scratch buffer must not be shared between
+        // them. Kept per-thread rather than per-event to preserve the original intent
+        // of avoiding an allocation on every single event.
+        [ThreadStatic]
+        private static StringBuilder? _sBuilder;
+        protected static StringBuilder SBuilder => _sBuilder ??= new StringBuilder(40);
+
+
         public bool IsDisposed { get; private set; }
 
         protected NetEventSubscription(NetEventCallback callback)
@@ -290,8 +368,14 @@ namespace pylorak.Windows.WFP
 
         private void NativeCallbackHandler0(IntPtr context, IntPtr netEvent1)
         {
-            Interop.FWPM_NET_EVENT1 ev = PInvokeHelper.PtrToStructure<Interop.FWPM_NET_EVENT1>(netEvent1);
-            _callback(new NetEventData(ev, SBuilder));
+            // This is invoked by native code. A managed exception escaping back into
+            // FWPUClnt terminates the process, so nothing may propagate out of here.
+            try
+            {
+                Interop.FWPM_NET_EVENT1 ev = PInvokeHelper.PtrToStructure<Interop.FWPM_NET_EVENT1>(netEvent1);
+                _callback(new NetEventData(ev, SBuilder));
+            }
+            catch { }
         }
 
         protected override void Dispose(bool disposing)
@@ -348,8 +432,14 @@ namespace pylorak.Windows.WFP
 
         private void NativeCallbackHandler1(IntPtr context, IntPtr netEvent1)
         {
-            var ev = PInvokeHelper.PtrToStructure<Interop.FWPM_NET_EVENT2>(netEvent1);
-            _callback(new NetEventData(ev, SBuilder));
+            // This is invoked by native code. A managed exception escaping back into
+            // FWPUClnt terminates the process, so nothing may propagate out of here.
+            try
+            {
+                var ev = PInvokeHelper.PtrToStructure<Interop.FWPM_NET_EVENT2>(netEvent1);
+                _callback(new NetEventData(ev, SBuilder));
+            }
+            catch { }
         }
 
         protected override void Dispose(bool disposing)

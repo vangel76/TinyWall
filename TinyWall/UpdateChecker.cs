@@ -28,6 +28,18 @@ namespace pylorak.TinyWall
 
         internal static void StartUpdate()
         {
+            if (!UpdateChecker.UpdatesEnabled)
+            {
+                Utils.ShowMessageBox(
+                    "Online updates are disabled in this build." + Environment.NewLine + Environment.NewLine +
+                    "This is a fork of TinyWall and is not updated from tinywall.pados.hu. " +
+                    "Rebuild and reinstall from source to update it.",
+                    Resources.Messages.TinyWallUpdater,
+                    TaskDialogCommonButtons.Ok,
+                    TaskDialogIcon.Information);
+                return;
+            }
+
             var updater = new Updater();
             var descriptor = new UpdateDescriptor();
             updater.State = UpdaterState.GettingDescriptor;
@@ -255,6 +267,23 @@ namespace pylorak.TinyWall
 
     internal static class UpdateChecker
     {
+        /// <summary>
+        /// Master switch for the whole online update mechanism.
+        ///
+        /// This is a fork. Its binaries are not the ones published at tinywall.pados.hu
+        /// and are not signed by that publisher, so pulling updates from there is both
+        /// wrong (it would replace this build with the upstream one) and an unnecessary
+        /// remote trust dependency: the update descriptor is authenticated by nothing
+        /// but TLS to a single host.
+        ///
+        /// Set to true only if this fork gains its own update infrastructure, in which
+        /// case UPDATE_HOST and the publisher pin in Updater.InstallUpdate() must be
+        /// pointed at it first.
+        ///
+        /// Not a const, so that the guarded code still compiles and is checked.
+        /// </summary>
+        internal static readonly bool UpdatesEnabled = false;
+
         private const int UPDATER_VERSION = 7;
         private const string UPDATE_HOST = @"tinywall.pados.hu";
         private const string URL_UPDATE_DESCRIPTOR = @"https://" + UPDATE_HOST + @"/updates/UpdVer{0}/update.json";
@@ -282,6 +311,11 @@ namespace pylorak.TinyWall
 
         internal static UpdateDescriptor GetDescriptor()
         {
+            // Belt and braces: no caller should reach this when updates are off, but make
+            // it impossible for any code path to contact the update host regardless.
+            if (!UpdatesEnabled)
+                throw new InvalidOperationException("The online update mechanism is disabled in this build.");
+
             var url = string.Format(CultureInfo.InvariantCulture, URL_UPDATE_DESCRIPTOR, UPDATER_VERSION);
             var tmpFile = Path.GetTempFileName();
 

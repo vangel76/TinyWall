@@ -1531,7 +1531,7 @@ namespace pylorak.TinyWall
                         }
 
                         // Check for updates once every 2 days
-                        if (ActiveConfig.Service.AutoUpdateCheck && (DateTime.Now - LastUpdateCheck >= TimeSpan.FromDays(2)))
+                        if (UpdateChecker.UpdatesEnabled && ActiveConfig.Service.AutoUpdateCheck && (DateTime.Now - LastUpdateCheck >= TimeSpan.FromDays(2)))
                         {
                             LastUpdateCheck = DateTime.Now;
                             UpdaterMethod();

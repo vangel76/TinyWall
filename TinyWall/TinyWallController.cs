@@ -406,7 +406,7 @@ namespace pylorak.TinyWall
             // If we fail (for whatever reason, no internet, server down etc.), do it silently.
             try
             {
-                if (ActiveConfig.Service.AutoUpdateCheck)
+                if (UpdateChecker.UpdatesEnabled && ActiveConfig.Service.AutoUpdateCheck)
                 {
                     UpdateModule? MainAppModule = FirewallState.Update?.GetModule(UpdateDescriptor.MODULE_NAME_MAINBIN);
                     if (MainAppModule is null)

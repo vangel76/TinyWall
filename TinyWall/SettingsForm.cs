@@ -121,7 +121,13 @@ namespace pylorak.TinyWall
             try
             {
                 // General page
-                chkAutoUpdateCheck.Checked = TmpConfig.Service.AutoUpdateCheck;
+                chkAutoUpdateCheck.Checked = TmpConfig.Service.AutoUpdateCheck && UpdateChecker.UpdatesEnabled;
+
+                // This fork has no update infrastructure of its own, so do not offer
+                // controls that cannot do anything. See UpdateChecker.UpdatesEnabled.
+                chkAutoUpdateCheck.Enabled = UpdateChecker.UpdatesEnabled;
+                btnUpdate.Enabled = UpdateChecker.UpdatesEnabled;
+
                 chkAskForExceptionDetails.Checked = TmpConfig.Controller.AskForExceptionDetails;
                 chkEnableHotkeys.Checked = TmpConfig.Controller.EnableGlobalHotkeys;
                 comboLanguages.SelectedIndex = 0;
@@ -341,7 +347,7 @@ namespace pylorak.TinyWall
             // Save settings
             TmpConfig.Controller.AskForExceptionDetails = chkAskForExceptionDetails.Checked;
             TmpConfig.Controller.EnableGlobalHotkeys = chkEnableHotkeys.Checked;
-            TmpConfig.Service.AutoUpdateCheck = chkAutoUpdateCheck.Checked;
+            TmpConfig.Service.AutoUpdateCheck = chkAutoUpdateCheck.Checked && UpdateChecker.UpdatesEnabled;
             TmpConfig.Controller.SettingsTabIndex = tabControl1.SelectedIndex;
             TmpConfig.Service.LockHostsFile = chkLockHostsFile.Checked;
             TmpConfig.Service.Blocklists.EnablePortBlocklist = chkBlockMalwarePorts.Checked;

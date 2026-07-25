@@ -340,10 +340,25 @@ namespace pylorak.TinyWall
         internal static string RandomString(int length)
         {
             const string chars = @"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
-            char[] buffer = new char[length];
-            for (int i = 0; i < length; i++)
+
+            // This produces the salt for the password hash (see PasswordLock.SetPass), so it
+            // must come from a cryptographic RNG. System.Random is seeded from the clock and
+            // would yield predictable, potentially colliding salts across installations.
+            using var rng = System.Security.Cryptography.RandomNumberGenerator.Create();
+
+            // Reject values in the incomplete final block of the byte range so that every
+            // character of the alphabet stays equally likely.
+            int unbiasedLimit = 256 - (256 % chars.Length);
+
+            var buffer = new char[length];
+            var oneByte = new byte[1];
+            for (int i = 0; i < length; )
             {
-                buffer[i] = chars[_rng.Next(chars.Length)];
+                rng.GetBytes(oneByte);
+                if (oneByte[0] >= unbiasedLimit)
+                    continue;
+
+                buffer[i++] = chars[oneByte[0] % chars.Length];
             }
             return new string(buffer);
         }

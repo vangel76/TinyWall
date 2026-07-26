@@ -151,8 +151,9 @@ namespace pylorak.TinyWall
         [DataMember(EmitDefaultValue = false)]
         public bool LockHostsFile { get; set; } = true;
 
+        // Defaults to false in this fork; see UpdateChecker.UpdatesEnabled.
         [DataMember(EmitDefaultValue = false)]
-        public bool AutoUpdateCheck { get; set; } = true;
+        public bool AutoUpdateCheck { get; set; } = false;
 
         [DataMember(EmitDefaultValue = false)]
         public FirewallMode StartupMode { get; set; } = FirewallMode.Normal;

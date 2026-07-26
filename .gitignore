@@ -4,6 +4,11 @@
 *.zip
 *.suo
 
+# Unpublished vulnerability reports. This repository is a PUBLIC fork, so
+# committing these would disclose the findings before the upstream author has
+# been notified. Remove this entry only after coordinating with him.
+/security/
+
 /.vs/
 /.tx/
 

@@ -15,6 +15,24 @@ TinyWall is a free, lightweight, and non-intrusive, secure by default firewall f
 
 This repository houses the source code of TinyWall as found at its [official website](https://tinywall.pados.hu).
 
+## About this fork
+
+This is a personal fork of [pylorak/tinywall](https://github.com/pylorak/tinywall), maintained for private use. It is **not** affiliated with or endorsed by Károly Pados, and the binaries built from it are **not** the ones distributed at tinywall.pados.hu.
+
+The fork exists to carry a small set of changes from a security review of 3.5.1 (`1df71b1`, upstream tag `rel-3.4.1`). They live on the [`security-hardening`](../../tree/security-hardening) branch:
+
+- **WFP net-event handling** — the per-subscription `StringBuilder` was shared across callbacks that WFP does not guarantee to serialize; the native callback handlers had no exception containment, so a fault could terminate the SYSTEM service; and the app-ID blob was read with `PtrToStringAuto()`, ignoring the blob length and scanning past the buffer for a terminator.
+- **IPv6 formatting** — addresses were rendered non-canonically (`::1` became `0:0:0:0:0:0:0:0001`), which silently defeated the `"::1"` loopback comparison in auto-learn mode. Now RFC 5952 canonical form.
+- **Update path** — the downloaded installer was executed with no hash and no signature check. It is now verified by hash (when the descriptor supplies one), by Authenticode, and against the publisher of the running executable; descriptor download URLs are constrained to HTTPS on the update host.
+- **Password salt** — generated with `RandomNumberGenerator` instead of a clock-seeded `System.Random`.
+- **Online updates are disabled entirely** in this fork (`UpdateChecker.UpdatesEnabled`). These binaries are not signed by the upstream publisher, so pulling updates from tinywall.pados.hu would replace this build with the upstream one. Update by rebuilding from source.
+
+The first four are upstream-suitable and are being offered upstream. The update-disable commit is fork-only.
+
+Builds from this fork are **unsigned**, so Windows will report an unknown publisher on install. If you fork this in turn and distribute binaries, please follow the upstream request below and pick a name dissimilar to "TinyWall".
+
+See [CLAUDE.md](CLAUDE.md) for build and architecture notes.
+
 ## How to build
 
 ### Necessary tools
@@ -42,6 +60,15 @@ This repository houses the source code of TinyWall as found at its [official web
 1. Update the files as necessary inside the `MsiSetup\Sources\CommonAppData\TinyWall` folder. See instructions above about creating the database.
 1. Open the solution file in Visual Studio and compile the `MsiSetup` project.
 1. Done.
+
+To build the installer from the command line instead, `WixTargetsPath` has to be passed explicitly unless the WiX Visual Studio extension is installed, because the project otherwise looks for the targets under the Visual Studio directory:
+
+```powershell
+& $msbuild MsiSetup\MsiSetup.wixproj /p:Configuration=Release /p:Platform=x86 `
+    "/p:WixTargetsPath=${env:ProgramFiles(x86)}\MSBuild\Microsoft\WiX\v3.x\wix.targets"
+```
+
+Note the output is `MsiSetup\bin\Release\TinyWall_x86.msi`. Use the .NET Framework MSBuild, not `dotnet build` — the COM references make the latter fail with `MSB4803`.
 
 ## Contributing
 

@@ -48,8 +48,7 @@ namespace pylorak.TinyWall
                 pipeClient.Connect(1000);
                 pipeClient.ReadMode = PipeTransmissionMode.Message;
 
-                if (!AuthServer(pipeClient))
-                    throw new InvalidOperationException("Server authentication failed.");
+                AuthServer(pipeClient);
 
                 // Send command
                 SerializationHelper.SerializeToPipe<TwMessage>(pipeClient, msg);
@@ -57,25 +56,39 @@ namespace pylorak.TinyWall
                 // Get response
                 return SerializationHelper.DeserializeFromPipe<TwMessage>(pipeClient, 20000, TwMessageComError.Instance);
             }
-            catch
+            catch (Exception ex)
             {
+                Utils.LogException(ex, Utils.LOG_ID_GUI);
                 return TwMessageComError.Instance;
             }
         }
 
-        private static bool AuthServer(NamedPipeClientStream pipeClient)
+        private static void AuthServer(NamedPipeClientStream pipeClient)
         {
 #if !DEBUG
             SecurityIdentifier expectedOwner = new(WellKnownSidType.LocalSystemSid, null);
             if (pipeClient.GetAccessControl().GetOwner(typeof(SecurityIdentifier)) is not SecurityIdentifier owner || !owner.Equals(expectedOwner))
-                return false;
+                throw new InvalidOperationException("Pipe server owner is not LocalSystem.");
             if (!Utils.SafeNativeMethods.GetNamedPipeServerProcessId(pipeClient.SafePipeHandle.DangerousGetHandle(), out ulong serverPid))
-                return false;
+                throw new InvalidOperationException("Could not query pipe server PID.");
+            if (serverPid > uint.MaxValue)
+                throw new InvalidOperationException("Pipe server PID is outside the supported range.");
 
+            using var scm = new pylorak.Windows.Services.ServiceControlManager();
+            uint? registeredServicePid = scm.GetServicePid(TinyWallService.SERVICE_NAME);
+            if (!registeredServicePid.HasValue || registeredServicePid.Value != (uint)serverPid)
+                throw new InvalidOperationException($"Pipe server PID {serverPid} does not match TinyWall service PID {registeredServicePid?.ToString() ?? "none"}.");
+
+            // Process path queries for a SYSTEM service can be denied to a normal
+            // interactive user. If Windows permits the query, retain it as an
+            // additional identity check; SCM PID + SYSTEM pipe ownership remain
+            // mandatory regardless.
             string serverFilePath = Utils.GetPathOfProcess((uint)serverPid);
-            return serverFilePath.Equals(pylorak.Windows.ProcessManager.ExecutablePath, StringComparison.OrdinalIgnoreCase);
+            if (!string.IsNullOrEmpty(serverFilePath) &&
+                !serverFilePath.Equals(pylorak.Windows.ProcessManager.ExecutablePath, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidOperationException($"Pipe server executable path mismatch: {serverFilePath}");
 #else
-            return true;
+            return;
 #endif
         }
 

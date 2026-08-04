@@ -1210,7 +1210,9 @@ namespace pylorak.TinyWall
                     config.StartupMode = FirewallMode.BlockAll;
                 }
                 config.ValidateForService();
-                if (config.CaptureExecutableIdentities())
+                IdentityRefreshResult identityRefresh = ApplicationIdentityManager.Refresh(config, false);
+                bool identitiesCaptured = config.CaptureExecutableIdentities();
+                if (identityRefresh.Changed || identitiesCaptured)
                     config.Save(ConfigSavePath);
                 return config;
             }
@@ -1596,6 +1598,8 @@ namespace pylorak.TinyWall
                             try
                             {
                                 ServerConfiguration candidate = Utils.DeepClone(args.Config);
+                                ApplicationIdentityManager.Refresh(candidate, false);
+                                candidate.CaptureExecutableIdentities();
                                 candidate.ValidateForService();
                                 ActiveConfig.Service = candidate;
                                 ReapplySettings();
@@ -1622,6 +1626,33 @@ namespace pylorak.TinyWall
                         VisibleState.HasPassword = PasswordLock.HasPassword;
                         VisibleState.Locked = !IsClientUnlocked(clientIdentity);
                         return args.CreateResponse(GlobalInstances.ServerChangeset, ActiveConfig.Service, VisibleState, warning);
+                    }
+                case MessageType.REFRESH_APPLICATION_IDENTITIES:
+                    {
+                        var args = (TwMessageIdentityRefresh)req;
+                        ServerConfiguration oldConfig = ActiveConfig.Service;
+                        try
+                        {
+                            ServerConfiguration candidate = Utils.DeepClone(ActiveConfig.Service);
+                            IdentityRefreshResult result = ApplicationIdentityManager.Refresh(candidate, true);
+                            if (result.Changed)
+                            {
+                                candidate.ValidateForService();
+                                ActiveConfig.Service = candidate;
+                                InstallFirewallRules();
+                                ActiveConfig.Service.Save(ConfigSavePath);
+                                GlobalInstances.ServerChangeset = Guid.NewGuid();
+                            }
+                            return args.CreateResponse(result);
+                        }
+                        catch (Exception ex)
+                        {
+                            Utils.LogException(ex, Utils.LOG_ID_SERVICE);
+                            ActiveConfig.Service = oldConfig;
+                            try { InstallFirewallRules(); }
+                            catch (Exception rollbackEx) { Utils.LogException(rollbackEx, Utils.LOG_ID_SERVICE); }
+                            return TwMessageError.Instance;
+                        }
                     }
                 case MessageType.ADD_TEMPORARY_EXCEPTION:
                     {
@@ -2098,13 +2129,17 @@ namespace pylorak.TinyWall
             }
 
             // Certain things we don't want to whitelist
-            if (Utils.IsNullOrEmpty(entry.AppPath)
-                || string.Equals(entry.AppPath, "System", StringComparison.InvariantCultureIgnoreCase)
-                || string.Equals(entry.AppPath, "svchost.exe", StringComparison.InvariantCultureIgnoreCase)
-                )
+            bool hasPackageIdentity = UwpPackageList.IsAppContainerSid(entry.PackageId);
+            if ((!hasPackageIdentity && Utils.IsNullOrEmpty(entry.AppPath))
+                || (!hasPackageIdentity && string.Equals(entry.AppPath, "System", StringComparison.InvariantCultureIgnoreCase))
+                || (!hasPackageIdentity && string.Equals(entry.AppPath, "svchost.exe", StringComparison.InvariantCultureIgnoreCase)))
                 return;
 
-            var newSubject = new ExecutableSubject(entry.AppPath);
+            ExceptionSubject newSubject;
+            if (!ApplicationIdentityManager.TryCreateAppContainerSubject(entry.PackageId, entry.AppPath, out AppContainerSubject? packageSubject))
+                newSubject = new ExecutableSubject(entry.AppPath!);
+            else
+                newSubject = packageSubject!;
 
             lock (LearningNewExceptions)
             {
@@ -2148,6 +2183,7 @@ namespace pylorak.TinyWall
                    type == MessageType.UNLOCK ||
                    type == MessageType.MODE_SWITCH ||
                    type == MessageType.PUT_SETTINGS ||
+                   type == MessageType.REFRESH_APPLICATION_IDENTITIES ||
                    type == MessageType.LOCK ||
                    type == MessageType.SET_PASSPHRASE ||
                    type == MessageType.STOP_SERVICE;

@@ -1,4 +1,7 @@
 ﻿using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
 using System.Security.Cryptography.X509Certificates;
 using System.Runtime.Serialization;
 using System.Text.Json;
@@ -193,6 +196,30 @@ namespace pylorak.TinyWall
         [DataMember(EmitDefaultValue = false)]
         public string? ExpectedPublisherKeySha256 { get; private set; }
 
+        // Signed applications sometimes install each release in a sibling directory
+        // (for example app-1.2.3). These fields describe that layout without accepting
+        // arbitrary wildcard paths. They are never populated for unsigned files.
+        [DataMember(EmitDefaultValue = false)]
+        public string? TrustedPathRoot { get; private set; }
+
+        [DataMember(EmitDefaultValue = false)]
+        public string? VersionDirectoryPrefix { get; private set; }
+
+        [DataMember(EmitDefaultValue = false)]
+        public string? VersionDirectorySuffix { get; private set; }
+
+        [DataMember(EmitDefaultValue = false)]
+        public string? RelativeExecutablePath { get; private set; }
+
+        [DataMember(EmitDefaultValue = false)]
+        public string? ExpectedOriginalFileName { get; private set; }
+
+        [DataMember(EmitDefaultValue = false)]
+        public string? MinimumTrustedVersion { get; private set; }
+
+        [DataMember(EmitDefaultValue = false)]
+        public string? MinimumTrustedFileVersion { get; private set; }
+
         [JsonIgnore]
         public string ExecutableName
         {
@@ -200,11 +227,21 @@ namespace pylorak.TinyWall
         }
 
         [JsonConstructor]
-        public ExecutableSubject(string executablePath, string? expectedSha256 = null, string? expectedPublisherKeySha256 = null)
+        public ExecutableSubject(string executablePath, string? expectedSha256 = null, string? expectedPublisherKeySha256 = null,
+            string? trustedPathRoot = null, string? versionDirectoryPrefix = null, string? versionDirectorySuffix = null,
+            string? relativeExecutablePath = null, string? expectedOriginalFileName = null, string? minimumTrustedVersion = null,
+            string? minimumTrustedFileVersion = null)
         {
             this.ExecutablePath = executablePath;
             ExpectedSha256 = expectedSha256;
             ExpectedPublisherKeySha256 = expectedPublisherKeySha256;
+            TrustedPathRoot = trustedPathRoot;
+            VersionDirectoryPrefix = versionDirectoryPrefix;
+            VersionDirectorySuffix = versionDirectorySuffix;
+            RelativeExecutablePath = relativeExecutablePath;
+            ExpectedOriginalFileName = expectedOriginalFileName;
+            MinimumTrustedVersion = minimumTrustedVersion;
+            MinimumTrustedFileVersion = minimumTrustedFileVersion;
         }
 
         private string? _HashSha1;
@@ -248,9 +285,312 @@ namespace pylorak.TinyWall
 
             var resolved = new ExecutableSubject(resolvedPath);
             if (resolved.IsSigned && resolved.CertValid && !string.IsNullOrEmpty(resolved.CertPublicKeySha256))
+            {
                 ExpectedPublisherKeySha256 = resolved.CertPublicKeySha256;
+                CaptureSignedPathDescriptor(resolvedPath);
+            }
             else
                 ExpectedSha256 = Hasher.HashFile(resolvedPath);
+            return true;
+        }
+
+        private void CaptureSignedPathDescriptor(string resolvedPath)
+        {
+            try
+            {
+                try
+                {
+                    FileVersionInfo versionInfo = FileVersionInfo.GetVersionInfo(resolvedPath);
+                    ExpectedOriginalFileName = versionInfo.OriginalFilename;
+                    if (Version.TryParse(versionInfo.FileVersion, out Version? fileVersion) && fileVersion is not null)
+                        MinimumTrustedFileVersion = fileVersion.ToString();
+                }
+                catch { }
+
+                DirectoryInfo? versionDir = Directory.GetParent(resolvedPath);
+                for (int depth = 0; (depth < 4) && (versionDir?.Parent is not null); ++depth, versionDir = versionDir.Parent)
+                {
+                    if (!TrySplitVersionedDirectoryName(versionDir.Name, out string prefix, out string suffix, out Version version))
+                        continue;
+
+                    string root = Path.GetFullPath(versionDir.Parent.FullName).TrimEnd(Path.DirectorySeparatorChar);
+                    string versionPath = Path.GetFullPath(versionDir.FullName).TrimEnd(Path.DirectorySeparatorChar);
+                    if (!IsSafeRefreshRoot(root) || !IsPathWithinRoot(versionPath, root))
+                        return;
+
+                    string relative = resolvedPath.Substring(versionPath.Length).TrimStart(Path.DirectorySeparatorChar);
+                    if (string.IsNullOrEmpty(relative) || Path.IsPathRooted(relative) || relative.Contains(".."))
+                        return;
+
+                    TrustedPathRoot = root;
+                    VersionDirectoryPrefix = prefix;
+                    VersionDirectorySuffix = suffix;
+                    RelativeExecutablePath = relative;
+                    MinimumTrustedVersion = version.ToString();
+                    return;
+                }
+            }
+            catch
+            {
+                // Identity pinning still succeeds. Only automatic path refresh is disabled.
+            }
+        }
+
+        internal bool EnsureSignedPathDescriptor()
+        {
+            if (string.IsNullOrEmpty(ExpectedPublisherKeySha256)
+                || !string.IsNullOrEmpty(TrustedPathRoot))
+                return false;
+
+            CaptureSignedPathDescriptor(ResolvePath(ExecutablePath));
+            return !string.IsNullOrEmpty(TrustedPathRoot);
+        }
+
+        internal bool TryRefreshVersionedPath()
+        {
+            if (string.IsNullOrEmpty(ExpectedPublisherKeySha256)
+                || string.IsNullOrEmpty(TrustedPathRoot)
+                || VersionDirectoryPrefix is null
+                || VersionDirectorySuffix is null
+                || string.IsNullOrEmpty(RelativeExecutablePath)
+                || !Version.TryParse(MinimumTrustedVersion, out Version minimumVersion))
+                return false;
+
+            string root;
+            try { root = Path.GetFullPath(TrustedPathRoot).TrimEnd(Path.DirectorySeparatorChar); }
+            catch { return false; }
+
+            if (!IsSafeRefreshRoot(root) || !Directory.Exists(root) || HasReparsePoint(root))
+                return false;
+
+            var candidates = new List<(Version Version, string Path)>();
+            try
+            {
+                int inspected = 0;
+                foreach (string directory in Directory.EnumerateDirectories(root))
+                {
+                    if (++inspected > 512)
+                        return false;
+
+                    string directoryName = Path.GetFileName(directory);
+                    if (!TrySplitVersionedDirectoryName(directoryName, out string prefix, out string suffix, out Version version)
+                        || !string.Equals(prefix, VersionDirectoryPrefix, StringComparison.OrdinalIgnoreCase)
+                        || !string.Equals(suffix, VersionDirectorySuffix, StringComparison.OrdinalIgnoreCase)
+                        || version < minimumVersion
+                        || HasReparsePoint(directory))
+                        continue;
+
+                    string candidate = Path.GetFullPath(Path.Combine(directory, RelativeExecutablePath));
+                    if (!IsPathWithinRoot(candidate, directory)
+                        || !File.Exists(candidate)
+                        || HasReparsePointBetween(directory, candidate))
+                        continue;
+
+                    var identity = new ExecutableSubject(candidate);
+                    if (!identity.IsSigned || !identity.CertValid
+                        || !string.Equals(ExpectedPublisherKeySha256, identity.CertPublicKeySha256, StringComparison.OrdinalIgnoreCase))
+                        continue;
+
+                    string? originalName = null;
+                    Version? candidateFileVersion = null;
+                    try
+                    {
+                        FileVersionInfo versionInfo = FileVersionInfo.GetVersionInfo(candidate);
+                        originalName = versionInfo.OriginalFilename;
+                        Version.TryParse(versionInfo.FileVersion, out candidateFileVersion);
+                    }
+                    catch { }
+                    if (!string.IsNullOrEmpty(ExpectedOriginalFileName)
+                        && !string.Equals(ExpectedOriginalFileName, originalName, StringComparison.OrdinalIgnoreCase))
+                        continue;
+                    if (Version.TryParse(MinimumTrustedFileVersion, out Version? minimumFileVersion)
+                        && minimumFileVersion is not null
+                        && (candidateFileVersion is null || candidateFileVersion < minimumFileVersion))
+                        continue;
+
+                    candidates.Add((version, candidate));
+                }
+            }
+            catch { return false; }
+
+            if (candidates.Count == 0)
+                return false;
+
+            candidates.Sort((left, right) => right.Version.CompareTo(left.Version));
+            string selectedPath = candidates[0].Path;
+            if (string.Equals(Path.GetFullPath(ResolvePath(ExecutablePath)), selectedPath, StringComparison.OrdinalIgnoreCase))
+                return false;
+
+            ExecutablePath = selectedPath;
+            MinimumTrustedVersion = candidates[0].Version.ToString();
+            try
+            {
+                if (Version.TryParse(FileVersionInfo.GetVersionInfo(selectedPath).FileVersion, out Version? fileVersion)
+                    && fileVersion is not null)
+                    MinimumTrustedFileVersion = fileVersion.ToString();
+            }
+            catch { }
+            _HashSha1 = null;
+            _CertPublicKeySha256 = null;
+            _CertSubject = null;
+            _CertStatus = null;
+            return true;
+        }
+
+        internal static bool TrySplitVersionedDirectoryName(string name, out string prefix, out string suffix, out Version version)
+        {
+            prefix = string.Empty;
+            suffix = string.Empty;
+            version = new Version(0, 0);
+
+            for (int start = 0; start < name.Length; ++start)
+            {
+                if (!char.IsDigit(name[start]))
+                    continue;
+
+                int end = start;
+                bool hasDot = false;
+                while (end < name.Length && (char.IsDigit(name[end]) || name[end] == '.'))
+                {
+                    hasDot |= name[end] == '.';
+                    ++end;
+                }
+
+                while ((end > start) && name[end - 1] == '.')
+                    --end;
+
+                string token = name.Substring(start, end - start);
+                if (hasDot && Version.TryParse(token, out Version? parsed) && parsed is not null)
+                {
+                    prefix = name.Substring(0, start);
+                    suffix = name.Substring(end);
+                    version = parsed;
+                    return true;
+                }
+
+                start = Math.Max(start, end - 1);
+            }
+
+            return false;
+        }
+
+        internal static bool IsPathWithinRoot(string path, string root)
+        {
+            try
+            {
+                string fullPath = Path.GetFullPath(path).TrimEnd(Path.DirectorySeparatorChar);
+                string fullRoot = Path.GetFullPath(root).TrimEnd(Path.DirectorySeparatorChar);
+                return fullPath.Length > fullRoot.Length
+                    && fullPath.StartsWith(fullRoot + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
+            }
+            catch { return false; }
+        }
+
+        internal void ValidateIdentityMetadata()
+        {
+            if (string.IsNullOrWhiteSpace(ExecutablePath) || ExecutablePath.Length > 32767)
+                throw new InvalidDataException("Invalid executable path.");
+            if (!IsOptionalSha256(ExpectedSha256) || !IsOptionalSha256(ExpectedPublisherKeySha256))
+                throw new InvalidDataException("Invalid executable identity hash.");
+            if (!string.IsNullOrEmpty(ExpectedSha256) && !string.IsNullOrEmpty(ExpectedPublisherKeySha256))
+                throw new InvalidDataException("Executable identity has conflicting pins.");
+
+            bool hasRefreshMetadata = !string.IsNullOrEmpty(TrustedPathRoot)
+                || VersionDirectoryPrefix is not null
+                || VersionDirectorySuffix is not null
+                || !string.IsNullOrEmpty(RelativeExecutablePath)
+                || !string.IsNullOrEmpty(MinimumTrustedVersion);
+            if (!hasRefreshMetadata)
+                return;
+
+            if (string.IsNullOrEmpty(ExpectedPublisherKeySha256)
+                || string.IsNullOrWhiteSpace(TrustedPathRoot)
+                || VersionDirectoryPrefix is null
+                || VersionDirectorySuffix is null
+                || string.IsNullOrWhiteSpace(RelativeExecutablePath))
+                throw new InvalidDataException("Incomplete executable path-refresh metadata.");
+
+            string trustedRoot = TrustedPathRoot!;
+            string directoryPrefix = VersionDirectoryPrefix;
+            string directorySuffix = VersionDirectorySuffix;
+            string relativePath = RelativeExecutablePath!;
+            if (trustedRoot.Length > 32767
+                || !IsSafeRefreshRoot(trustedRoot)
+                || directoryPrefix.Length > 255
+                || directorySuffix.Length > 255
+                || relativePath.Length > 32767
+                || Path.IsPathRooted(relativePath)
+                || directoryPrefix.IndexOfAny(new[] { '*', '?', '\\', '/' }) >= 0
+                || directorySuffix.IndexOfAny(new[] { '*', '?', '\\', '/' }) >= 0
+                || relativePath.IndexOfAny(new[] { '*', '?' }) >= 0
+                || HasParentTraversal(relativePath)
+                || !Version.TryParse(MinimumTrustedVersion, out _)
+                || (!string.IsNullOrEmpty(MinimumTrustedFileVersion) && !Version.TryParse(MinimumTrustedFileVersion, out _))
+                || (!string.IsNullOrEmpty(ExpectedOriginalFileName)
+                    && (ExpectedOriginalFileName!.Length > 255
+                        || !string.Equals(Path.GetFileName(ExpectedOriginalFileName), ExpectedOriginalFileName, StringComparison.Ordinal))))
+                throw new InvalidDataException("Invalid executable path-refresh metadata.");
+        }
+
+        private static bool IsOptionalSha256(string? value)
+        {
+            if (string.IsNullOrEmpty(value))
+                return true;
+            if (value!.Length != 64)
+                return false;
+            foreach (char c in value)
+            {
+                if (!Uri.IsHexDigit(c))
+                    return false;
+            }
+            return true;
+        }
+
+        private static bool HasParentTraversal(string relativePath)
+        {
+            foreach (string part in relativePath.Split(new[] { '\\', '/' }, StringSplitOptions.RemoveEmptyEntries))
+            {
+                if (part == "..")
+                    return true;
+            }
+            return false;
+        }
+
+        private static bool IsSafeRefreshRoot(string root)
+        {
+            if (string.IsNullOrWhiteSpace(root) || NetworkPath.IsNetworkPath(root))
+                return false;
+
+            string? pathRoot = Path.GetPathRoot(root)?.TrimEnd(Path.DirectorySeparatorChar);
+            return !string.IsNullOrEmpty(pathRoot)
+                && !string.Equals(root.TrimEnd(Path.DirectorySeparatorChar), pathRoot, StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static bool HasReparsePoint(string path)
+        {
+            try { return (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0; }
+            catch { return true; }
+        }
+
+        private static bool HasReparsePointBetween(string root, string path)
+        {
+            if (!IsPathWithinRoot(path, root))
+                return true;
+
+            try
+            {
+                string current = Path.GetDirectoryName(path) ?? string.Empty;
+                string fullRoot = Path.GetFullPath(root).TrimEnd(Path.DirectorySeparatorChar);
+                while (current.Length >= fullRoot.Length)
+                {
+                    if (HasReparsePoint(current))
+                        return true;
+                    if (string.Equals(current.TrimEnd(Path.DirectorySeparatorChar), fullRoot, StringComparison.OrdinalIgnoreCase))
+                        return false;
+                    current = Directory.GetParent(current)?.FullName ?? string.Empty;
+                }
+            }
+            catch { }
             return true;
         }
 
@@ -340,7 +680,9 @@ namespace pylorak.TinyWall
 
         public virtual ExecutableSubject ToResolved()
         {
-            return new ExecutableSubject(ResolvePath(ExecutablePath), ExpectedSha256, ExpectedPublisherKeySha256);
+            return new ExecutableSubject(ResolvePath(ExecutablePath), ExpectedSha256, ExpectedPublisherKeySha256,
+                TrustedPathRoot, VersionDirectoryPrefix, VersionDirectorySuffix, RelativeExecutablePath,
+                ExpectedOriginalFileName, MinimumTrustedVersion, MinimumTrustedFileVersion);
         }
 
         public override bool Equals(ExceptionSubject other)

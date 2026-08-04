@@ -400,4 +400,10 @@ The selected executable could be part of {0}. To ensure that this application ca
   <data name="UiThemeAuto" xml:space="preserve">
     <value>Automatic</value>
   </data>
+  <data name="RepairUpdatedApplications" xml:space="preserve">
+    <value>Repair updated applications</value>
+  </data>
+  <data name="ApplicationIdentityRefreshResult" xml:space="preserve">
+    <value>Updated {0} package rule(s) and {1} signed executable path(s). {2} rule(s) still require manual approval.</value>
+  </data>
 </root>

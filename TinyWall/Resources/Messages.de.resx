@@ -354,4 +354,10 @@ Die ausgewählte Datei kann zu {0} gehören. Um sicherzustellen, dass die Anwend
   <data name="UiThemeAuto" xml:space="preserve">
     <value>Systemeinstellung</value>
   </data>
+  <data name="RepairUpdatedApplications" xml:space="preserve">
+    <value>Aktualisierte Anwendungen reparieren</value>
+  </data>
+  <data name="ApplicationIdentityRefreshResult" xml:space="preserve">
+    <value>{0} Paketregel(n) und {1} signierte Programmpfadregel(n) aktualisiert. {2} Regel(n) benötigen weiterhin eine manuelle Freigabe.</value>
+  </data>
 </root>

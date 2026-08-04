@@ -23,6 +23,7 @@ namespace pylorak.TinyWall
                 MessageType.IS_LOCKED => (TwMessage?)JsonSerializer.Deserialize<TwMessageIsLocked>(ref reader, SourceGenerationContext.Default.TwMessageIsLocked),
                 MessageType.UNLOCK => (TwMessage?)JsonSerializer.Deserialize<TwMessageUnlock>(ref reader, SourceGenerationContext.Default.TwMessageUnlock),
                 MessageType.MODE_SWITCH => (TwMessage?)JsonSerializer.Deserialize<TwMessageModeSwitch>(ref reader, SourceGenerationContext.Default.TwMessageModeSwitch),
+                MessageType.REFRESH_APPLICATION_IDENTITIES => (TwMessage?)JsonSerializer.Deserialize<TwMessageIdentityRefresh>(ref reader, SourceGenerationContext.Default.TwMessageIdentityRefresh),
                 MessageType.SET_PASSPHRASE => (TwMessage?)JsonSerializer.Deserialize<TwMessageSetPassword>(ref reader, SourceGenerationContext.Default.TwMessageSetPassword),
                 MessageType.REINIT => (TwMessage?)JsonSerializer.Deserialize<TwMessageSimple>(ref reader, SourceGenerationContext.Default.TwMessageSimple),
                 MessageType.LOCK => (TwMessage?)JsonSerializer.Deserialize<TwMessageSimple>(ref reader, SourceGenerationContext.Default.TwMessageSimple),
@@ -58,6 +59,8 @@ namespace pylorak.TinyWall
                     JsonSerializer.Serialize<TwMessageUnlock>(writer, typedVal, SourceGenerationContext.Default.TwMessageUnlock); break;
                 case TwMessageModeSwitch typedVal:
                     JsonSerializer.Serialize<TwMessageModeSwitch>(writer, typedVal, SourceGenerationContext.Default.TwMessageModeSwitch); break;
+                case TwMessageIdentityRefresh typedVal:
+                    JsonSerializer.Serialize<TwMessageIdentityRefresh>(writer, typedVal, SourceGenerationContext.Default.TwMessageIdentityRefresh); break;
                 case TwMessageSetPassword typedVal:
                     JsonSerializer.Serialize<TwMessageSetPassword>(writer, typedVal, SourceGenerationContext.Default.TwMessageSetPassword); break;
                 case TwMessageSimple typedVal:
@@ -310,6 +313,32 @@ namespace pylorak.TinyWall
         public TwMessageModeSwitch CreateResponse(FirewallMode mode)
         {
             return new TwMessageModeSwitch(mode);
+        }
+    }
+
+    public record TwMessageIdentityRefresh : TwMessage
+    {
+        public int MigratedPackageRules { get; }
+        public int RefreshedExecutablePaths { get; }
+        public int UnresolvedRules { get; }
+
+        [JsonConstructor]
+        public TwMessageIdentityRefresh(int migratedPackageRules, int refreshedExecutablePaths, int unresolvedRules) :
+            base(MessageType.REFRESH_APPLICATION_IDENTITIES)
+        {
+            MigratedPackageRules = migratedPackageRules;
+            RefreshedExecutablePaths = refreshedExecutablePaths;
+            UnresolvedRules = unresolvedRules;
+        }
+
+        public static TwMessageIdentityRefresh CreateRequest()
+        {
+            return new TwMessageIdentityRefresh(0, 0, 0);
+        }
+
+        internal TwMessageIdentityRefresh CreateResponse(IdentityRefreshResult result)
+        {
+            return new TwMessageIdentityRefresh(result.MigratedPackageRules, result.RefreshedExecutablePaths, result.UnresolvedRules);
         }
     }
 

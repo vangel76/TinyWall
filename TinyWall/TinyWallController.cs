@@ -344,6 +344,14 @@ namespace pylorak.TinyWall
             catch { }
 
             InitializeComponent();
+            var repairUpdatedApplications = new ToolStripMenuItem
+            {
+                Name = "mnuRepairUpdatedApplications",
+                Text = Resources.Messages.ResourceManager.GetString("RepairUpdatedApplications") ?? "Repair updated applications",
+                Image = Resources.Icons.update
+            };
+            repairUpdatedApplications.Click += mnuRepairUpdatedApplications_Click;
+            TrayMenu.Items.Insert(TrayMenu.Items.IndexOf(mnuConnections) + 1, repairUpdatedApplications);
             Utils.SetRightToLeft(TrayMenu);
             MouseInterceptor.MouseLButtonDown += new MouseInterceptor.MouseHookLButtonDown(MouseInterceptor_MouseLButtonDown);
             TrafficTimer = new System.Threading.Timer(TrafficTimerTick, null, Timeout.Infinite, Timeout.Infinite);
@@ -943,6 +951,35 @@ namespace pylorak.TinyWall
                 ActiveForms.Remove(sf);
                 ApplyControllerSettings();
                 UpdateDisplay();
+            }
+        }
+
+        private void mnuRepairUpdatedApplications_Click(object? sender, EventArgs e)
+        {
+            if (!EnsureUnlockedServer())
+                return;
+
+            Cursor previousCursor = Cursor.Current;
+            Cursor.Current = Cursors.WaitCursor;
+            try
+            {
+                TwMessage response = GlobalInstances.Controller.RefreshApplicationIdentities();
+                if (response is not TwMessageIdentityRefresh result)
+                {
+                    DefaultPopups(response.Type);
+                    return;
+                }
+
+                LoadSettingsFromServer();
+                string template = Resources.Messages.ResourceManager.GetString("ApplicationIdentityRefreshResult")
+                    ?? "Updated {0} package rule(s) and {1} signed executable path(s). {2} rule(s) still require manual approval.";
+                string message = string.Format(CultureInfo.CurrentCulture, template,
+                    result.MigratedPackageRules, result.RefreshedExecutablePaths, result.UnresolvedRules);
+                ShowBalloonTip(message, result.UnresolvedRules == 0 ? ToolTipIcon.Info : ToolTipIcon.Warning);
+            }
+            finally
+            {
+                Cursor.Current = previousCursor;
             }
         }
 

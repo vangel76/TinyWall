@@ -112,11 +112,15 @@ namespace pylorak.TinyWall
                         pipeServer.WaitForConnection();
                         pipeServer.ReadMode = PipeTransmissionMode.Message;
 
-                        if (!AuthAsServer(pipeServer, out PipeClientIdentity? clientIdentity))
-                            throw new InvalidOperationException("Client authentication failed.");
-
-                        var req = SerializationHelper.DeserializeFromPipe<TwMessage>(pipeServer, 3000, TwMessageComError.Instance);
-                        var resp = m_RcvCallback(req, clientIdentity!);
+                        PipeClientIdentity? clientIdentity = null;
+                        var req = SerializationHelper.DeserializeFromPipe<TwMessage>(
+                            pipeServer,
+                            3000,
+                            TwMessageComError.Instance,
+                            () => clientIdentity = AuthAsServer(pipeServer));
+                        if (clientIdentity is null)
+                            throw new InvalidOperationException("Pipe client authentication did not complete.");
+                        var resp = m_RcvCallback(req, clientIdentity);
                         SerializationHelper.SerializeToPipe(pipeServer, resp);
                     }
                 }
@@ -127,31 +131,28 @@ namespace pylorak.TinyWall
             } //while
         }
 
-        private static bool AuthAsServer(NamedPipeServerStream stream, out PipeClientIdentity? clientIdentity)
+        private static PipeClientIdentity AuthAsServer(NamedPipeServerStream stream)
         {
-            clientIdentity = null;
 #if !DEBUG
             if (!Utils.SafeNativeMethods.GetNamedPipeClientProcessId(stream.SafePipeHandle.DangerousGetHandle(), out ulong clientPid))
-                return false;
+                throw new InvalidOperationException("Could not query pipe client PID.");
 
             string clientFilePath = Utils.GetPathOfProcess((uint)clientPid);
 
             if (!clientFilePath.Equals(pylorak.Windows.ProcessManager.ExecutablePath, StringComparison.OrdinalIgnoreCase))
-                return false;
+                throw new InvalidOperationException($"Pipe client executable path mismatch: {clientFilePath}");
 
             WindowsIdentity? identity = null;
             stream.RunAsClient(() => identity = WindowsIdentity.GetCurrent(true));
             if (identity?.User is null || !identity.IsAuthenticated)
-                return false;
+                throw new InvalidOperationException("Pipe client does not have an authenticated Windows identity.");
 
             using Process process = Process.GetProcessById((int)clientPid);
-            clientIdentity = new PipeClientIdentity(identity.User.Value, process.SessionId, clientPid);
-            return true;
+            return new PipeClientIdentity(identity.User.Value, process.SessionId, clientPid);
 #else
             using WindowsIdentity identity = WindowsIdentity.GetCurrent();
             using Process process = Process.GetCurrentProcess();
-            clientIdentity = new PipeClientIdentity(identity.User?.Value ?? "DEBUG", process.SessionId, (ulong)process.Id);
-            return true;
+            return new PipeClientIdentity(identity.User?.Value ?? "DEBUG", process.SessionId, (ulong)process.Id);
 #endif
         }
     }

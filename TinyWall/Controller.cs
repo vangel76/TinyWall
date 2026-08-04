@@ -62,6 +62,11 @@ namespace pylorak.TinyWall
             return Endpoint.QueueMessage(TwMessageModeSwitch.CreateRequest(mode)).Response.Type;
         }
 
+        public TwMessage RefreshApplicationIdentities()
+        {
+            return Endpoint.QueueMessage(TwMessageIdentityRefresh.CreateRequest()).Response;
+        }
+
         public MessageType RequestServerStop()
         {
             return Endpoint.QueueMessage(TwMessageSimple.CreateRequest(MessageType.STOP_SERVICE)).Response.Type;

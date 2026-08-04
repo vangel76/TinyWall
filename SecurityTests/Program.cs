@@ -17,6 +17,11 @@ internal static class Program
             ConfigurationRoundTripsThroughDpapi();
             ConfigurationValidationRejectsUnsafeValues();
             ExecutableIdentityPinsDetectReplacement();
+            VersionedPathRefreshRulesAreConstrained();
+            UnsignedExecutablesCannotAutoRefreshPaths();
+            SignedExecutablePathsRefreshWithinTrustedVersionRoot();
+            PackageRulesUseStableAppContainerIdentity();
+            IdentityRefreshMessagesRoundTrip();
             MessageSizeLimitIsBounded();
             Console.WriteLine("Security regression tests passed.");
             return 0;
@@ -84,6 +89,12 @@ internal static class Program
         ServerConfiguration config = CreateValidConfiguration();
         config.StartupMode = (FirewallMode)999;
         AssertThrows<InvalidDataException>(() => config.ValidateForService(), "Invalid startup mode passed validation.");
+
+        ServerConfiguration wildcardConfig = CreateValidConfiguration();
+        var wildcardSubject = new ExecutableSubject(@"C:\Apps\app-1.0\app.exe", null, new string('A', 64),
+            @"C:\Apps", "app-*", string.Empty, "app.exe", "app.exe", "1.0");
+        wildcardConfig.ActiveProfile.AppExceptions.Add(new FirewallExceptionV3(wildcardSubject, new TcpUdpPolicy(true)));
+        AssertThrows<InvalidDataException>(() => wildcardConfig.ValidateForService(), "Wildcard refresh metadata passed validation.");
     }
 
     private static void ExecutableIdentityPinsDetectReplacement()
@@ -102,6 +113,150 @@ internal static class Program
         {
             if (File.Exists(path)) File.Delete(path);
         }
+    }
+
+    private static void VersionedPathRefreshRulesAreConstrained()
+    {
+        Assert(ExecutableSubject.TrySplitVersionedDirectoryName("app-1.2.3", out string prefix, out string suffix, out Version version),
+            "Versioned application directory was not recognized.");
+        Assert(prefix == "app-" && suffix == string.Empty && version == new Version(1, 2, 3),
+            "Versioned application directory was parsed incorrectly.");
+        Assert(ExecutableSubject.TrySplitVersionedDirectoryName("anthropic.claude-code-2.1.221-win32-x64",
+            out prefix, out suffix, out version), "Embedded version directory was not recognized.");
+        Assert(prefix == "anthropic.claude-code-" && suffix == "-win32-x64" && version == new Version(2, 1, 221),
+            "Embedded version directory boundaries were parsed incorrectly.");
+        Assert(!ExecutableSubject.TrySplitVersionedDirectoryName("app-*", out _, out _, out _),
+            "Wildcard directory was accepted as a versioned directory.");
+
+        string root = Path.Combine(Path.GetTempPath(), "tinywall-root");
+        Assert(ExecutableSubject.IsPathWithinRoot(Path.Combine(root, "app-2.0", "app.exe"), root),
+            "Valid child path rejected.");
+        Assert(!ExecutableSubject.IsPathWithinRoot(Path.Combine(root + "-sibling", "app.exe"), root),
+            "Sibling path accepted as child path.");
+    }
+
+    private static void UnsignedExecutablesCannotAutoRefreshPaths()
+    {
+        string root = Path.Combine(Path.GetTempPath(), $"tinywall-refresh-{Guid.NewGuid():N}");
+        string oldDir = Path.Combine(root, "app-1.0.0");
+        string newDir = Path.Combine(root, "app-2.0.0");
+        try
+        {
+            Directory.CreateDirectory(oldDir);
+            Directory.CreateDirectory(newDir);
+            string oldPath = Path.Combine(oldDir, "sample.exe");
+            string newPath = Path.Combine(newDir, "sample.exe");
+            File.WriteAllText(oldPath, "old unsigned executable", Encoding.UTF8);
+            File.WriteAllText(newPath, "new unsigned executable", Encoding.UTF8);
+
+            var subject = new ExecutableSubject(oldPath);
+            Assert(subject.CaptureCurrentIdentity(), "Unsigned executable identity was not captured.");
+            Assert(!string.IsNullOrEmpty(subject.ExpectedSha256), "Unsigned executable was not SHA-256 pinned.");
+            Assert(string.IsNullOrEmpty(subject.TrustedPathRoot), "Unsigned executable received an automatic refresh root.");
+            Assert(!subject.TryRefreshVersionedPath(), "Unsigned executable path was automatically refreshed.");
+        }
+        finally
+        {
+            if (Directory.Exists(root)) Directory.Delete(root, true);
+        }
+    }
+
+    private static void SignedExecutablePathsRefreshWithinTrustedVersionRoot()
+    {
+        string signedSource = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "explorer.exe");
+        string root = Path.Combine(Path.GetTempPath(), $"tinywall-signed-refresh-{Guid.NewGuid():N}");
+        string oldDir = Path.Combine(root, "app-1.0.0");
+        string newDir = Path.Combine(root, "app-2.0.0");
+        try
+        {
+            Directory.CreateDirectory(oldDir);
+            Directory.CreateDirectory(newDir);
+            string oldPath = Path.Combine(oldDir, "explorer.exe");
+            string newPath = Path.Combine(newDir, "explorer.exe");
+            File.Copy(signedSource, oldPath);
+            File.Copy(signedSource, newPath);
+
+            var subject = new ExecutableSubject(oldPath);
+            Assert(subject.CaptureCurrentIdentity(), "Signed executable identity was not captured.");
+            Assert(!string.IsNullOrEmpty(subject.ExpectedPublisherKeySha256), "Signed executable was not publisher-pinned.");
+            Assert(string.Equals(subject.TrustedPathRoot, root, StringComparison.OrdinalIgnoreCase),
+                "Signed executable received an unexpected refresh root.");
+
+            File.Delete(oldPath);
+            Assert(subject.TryRefreshVersionedPath(), "Signed executable path was not refreshed.");
+            Assert(string.Equals(subject.ExecutablePath, newPath, StringComparison.OrdinalIgnoreCase),
+                "Signed executable refreshed outside expected version directory.");
+            Assert(subject.MatchesCapturedIdentity(), "Refreshed executable no longer matches publisher identity.");
+        }
+        finally
+        {
+            if (Directory.Exists(root)) Directory.Delete(root, true);
+        }
+    }
+
+    private static void PackageRulesUseStableAppContainerIdentity()
+    {
+        const string sid = "S-1-15-2-123456789-111111111-222222222-333333333-444444444-555555555-666666666";
+        Assert(UwpPackageList.IsAppContainerSid(sid), "Valid AppContainer SID rejected.");
+        Assert(!UwpPackageList.IsAppContainerSid("S-1-5-18"), "SYSTEM SID accepted as AppContainer SID.");
+        Assert(UwpPackageList.TryParsePackageFamilyName("Claude_1.24012.1.0_x64__pzs8sxrjxfjjc",
+            out string packageName, out string publisherId, out string familyName), "Versioned package folder was not parsed.");
+        Assert(packageName == "Claude" && publisherId == "pzs8sxrjxfjjc" && familyName == "Claude_pzs8sxrjxfjjc",
+            "Package family was derived incorrectly.");
+        Assert(!UwpPackageList.TryParsePackageFamilyName("Claude_*_pzs8sxrjxfjjc", out _, out _, out _),
+            "Wildcard package folder was accepted.");
+        Assert(UwpPackageList.TryDeriveAppContainerSid(familyName, out string derivedSid)
+            && UwpPackageList.IsAppContainerSid(derivedSid), "AppContainer SID derivation failed.");
+        Assert(ApplicationIdentityManager.TryCreateAppContainerSubject(derivedSid, null, out AppContainerSubject? learnedSubject)
+            && learnedSubject is not null && learnedSubject.Sid == derivedSid,
+            "Learning mode did not prefer stable package identity.");
+
+        string programFiles = Environment.GetEnvironmentVariable("ProgramW6432")
+            ?? Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
+        string packageRoot = Path.Combine(programFiles, "WindowsApps", "Contoso.App_2.0.0.0_x64__publisherid");
+        string executablePath = Path.Combine(packageRoot, "app", "Contoso.exe");
+        var package = new UwpPackageList.Package("Contoso.App", "CN=Contoso", "publisherid",
+            "Contoso.App_publisherid", packageRoot, sid, UwpPackageList.TamperedState.No);
+        var packageList = new UwpPackageList(new[] { package });
+        ServerConfiguration config = CreateValidConfiguration();
+        config.ActiveProfile.AppExceptions.Add(new FirewallExceptionV3(new ExecutableSubject(executablePath), new TcpUdpPolicy(true)));
+
+        IdentityRefreshResult result = ApplicationIdentityManager.Refresh(config, false, packageList);
+        Assert(result.MigratedPackageRules == 1, "Packaged executable rule was not migrated.");
+        Assert(config.ActiveProfile.AppExceptions[0].Subject is AppContainerSubject appContainer && appContainer.Sid == sid,
+            "Migrated package rule does not use stable AppContainer SID.");
+
+        var tamperedPackage = new UwpPackageList.Package("Contoso.App", "CN=Contoso", "publisherid",
+            "Contoso.App_publisherid", packageRoot, sid, UwpPackageList.TamperedState.Yes);
+        ServerConfiguration tamperedConfig = CreateValidConfiguration();
+        tamperedConfig.ActiveProfile.AppExceptions.Add(new FirewallExceptionV3(new ExecutableSubject(executablePath), new TcpUdpPolicy(true)));
+        IdentityRefreshResult tamperedResult = ApplicationIdentityManager.Refresh(tamperedConfig, false,
+            new UwpPackageList(new[] { tamperedPackage }));
+        Assert(tamperedResult.MigratedPackageRules == 0
+            && tamperedConfig.ActiveProfile.AppExceptions[0].Subject is ExecutableSubject,
+            "Tampered package was migrated to a trusted AppContainer rule.");
+
+        ServerConfiguration fallbackConfig = CreateValidConfiguration();
+        string fallbackPath = Path.Combine(programFiles, "WindowsApps", "Claude_1.24012.1.0_x64__pzs8sxrjxfjjc", "app", "Claude.exe");
+        fallbackConfig.ActiveProfile.AppExceptions.Add(new FirewallExceptionV3(new ExecutableSubject(fallbackPath), new TcpUdpPolicy(true)));
+        IdentityRefreshResult fallbackResult = ApplicationIdentityManager.Refresh(fallbackConfig, false,
+            new UwpPackageList(Array.Empty<UwpPackageList.Package>()));
+        Assert(fallbackResult.MigratedPackageRules == 1
+            && fallbackConfig.ActiveProfile.AppExceptions[0].Subject is AppContainerSubject fallbackSubject
+            && UwpPackageList.IsAppContainerSid(fallbackSubject.Sid),
+            "Package-family fallback did not create a stable AppContainer rule.");
+    }
+
+    private static void IdentityRefreshMessagesRoundTrip()
+    {
+        TwMessage message = new TwMessageIdentityRefresh(2, 3, 4);
+        byte[] serialized = SerializationHelper.Serialize(message);
+        TwMessage roundTrip = SerializationHelper.Deserialize<TwMessage>(serialized, TwMessageError.Instance);
+        Assert(roundTrip is TwMessageIdentityRefresh result
+            && result.MigratedPackageRules == 2
+            && result.RefreshedExecutablePaths == 3
+            && result.UnresolvedRules == 4,
+            "Identity refresh message did not round-trip.");
     }
 
     private static void MessageSizeLimitIsBounded()

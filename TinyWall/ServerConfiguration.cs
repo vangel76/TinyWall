@@ -236,7 +236,11 @@ namespace pylorak.TinyWall
                 foreach (FirewallExceptionV3 exception in profile.AppExceptions)
                 {
                     if (exception.Subject is ExecutableSubject executable)
+                    {
                         changed |= executable.CaptureCurrentIdentity();
+                        if (exception.Subject.GetType() == typeof(ExecutableSubject))
+                            changed |= executable.EnsureSignedPathDescriptor();
+                    }
                 }
             }
             return changed;
@@ -307,6 +311,14 @@ namespace pylorak.TinyWall
                         throw new InvalidDataException("Invalid application exception.");
                     if (!Enum.IsDefined(typeof(AppExceptionTimer), exception.Timer) || exception.Timer == AppExceptionTimer.Invalid)
                         throw new InvalidDataException("Invalid application-exception timer.");
+                    if (exception.Subject is ExecutableSubject executable)
+                        executable.ValidateIdentityMetadata();
+                    else if (exception.Subject is AppContainerSubject appContainer
+                        && (!UwpPackageList.IsAppContainerSid(appContainer.Sid)
+                            || string.IsNullOrWhiteSpace(appContainer.DisplayName) || appContainer.DisplayName.Length > MaxNameLength
+                            || appContainer.Publisher is null || appContainer.Publisher.Length > 2048
+                            || appContainer.PublisherId is null || appContainer.PublisherId.Length > MaxNameLength))
+                        throw new InvalidDataException("Invalid AppContainer identity.");
                 }
             }
 

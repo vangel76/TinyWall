@@ -27,6 +27,7 @@
         STOP_SERVICE,
         MINUTE_TIMER,
         REENUMERATE_ADDRESSES,
+        REFRESH_APPLICATION_IDENTITIES,
 
         // Service-to-client messages
         DATABASE_UPDATED,

@@ -38,6 +38,7 @@ namespace pylorak.TinyWall
     [JsonSerializable(typeof(TwMessageIsLocked))]
     [JsonSerializable(typeof(TwMessageUnlock))]
     [JsonSerializable(typeof(TwMessageModeSwitch))]
+    [JsonSerializable(typeof(TwMessageIdentityRefresh))]
     [JsonSerializable(typeof(TwMessageSetPassword))]
     [JsonSerializable(typeof(TwMessageSimple))]
     [JsonSerializable(typeof(TwMessageAddTempException))]
@@ -102,9 +103,10 @@ namespace pylorak.TinyWall
             pipe.Flush();
         }
 
-        public static T DeserializeFromPipe<T>(PipeStream pipe, int timeout_ms, T defInstance) where T : ISerializable<T>
+        public static T DeserializeFromPipe<T>(PipeStream pipe, int timeout_ms, T defInstance, Action? afterFirstRead = null) where T : ISerializable<T>
         {
             bool pipeClosed = false;
+            bool firstReadCompleted = false;
             var buf = new byte[4 * 1024];
 
             using var memoryStream = new MemoryStream();
@@ -113,6 +115,7 @@ namespace pylorak.TinyWall
             do
             {
                 int len = 0;
+                Exception? readException = null;
                 var res = pipe.BeginRead(buf, 0, buf.Length, delegate (IAsyncResult r)
                 {
                     try
@@ -120,19 +123,33 @@ namespace pylorak.TinyWall
                         len = pipe.EndRead(r);
                         if (len == 0)
                             pipeClosed = true;
+                    }
+                    catch (Exception ex)
+                    {
+                        readException = ex;
+                    }
+                    finally
+                    {
                         readDone.Set();
                     }
-                    catch { }
                 }, null);
 
                 if (!readDone.WaitOne(timeout_ms))
                     throw new TimeoutException("Timeout while waiting for answer from service.");
+                if (readException is not null)
+                    throw new IOException("Pipe read failed.", readException);
 
                 if (pipeClosed)
                     throw new IOException("Pipe closed.");
 
                 if (len < 0 || memoryStream.Length + len > MaxPipeMessageBytes)
                     throw new InvalidDataException($"Pipe message exceeds {MaxPipeMessageBytes} bytes.");
+
+                if (!firstReadCompleted)
+                {
+                    firstReadCompleted = true;
+                    afterFirstRead?.Invoke();
+                }
 
                 memoryStream.Write(buf, 0, len);
                 timeout_ms = 1000;

@@ -96,16 +96,14 @@
     <!-- Search for older versions -->
     <Property Id="OLDER_INCOMPATIBLE_FOUND" Secure="yes" />
     <Property Id="OLDER_UPGRADEABLE_FOUND" Secure="yes" />
-    <Property Id="SELF_FOUND" Secure="yes" />
     <Property Id="NEWER_FOUND" Secure="yes" />
     <Upgrade Id='{0D009F71-BB22-4962-AEE0-6D42FA952B84}'>
       <UpgradeVersion OnlyDetect='yes' Property='OLDER_INCOMPATIBLE_FOUND'
         Maximum="$(var.OldestUpgradeableVersion)" IncludeMaximum='no' />
+      <!-- Include the current version so rebuilt 3.6.0 packages replace earlier
+           3.6.0 packages instead of creating a side-by-side MSI registration. -->
       <UpgradeVersion Property='OLDER_UPGRADEABLE_FOUND'
         Minimum="$(var.OldestUpgradeableVersion)" IncludeMinimum='yes'
-        Maximum="$(var.ProductVersion)" IncludeMaximum='no' />
-      <UpgradeVersion OnlyDetect='yes' Property='SELF_FOUND'
-        Minimum="$(var.ProductVersion)" IncludeMinimum='yes'
         Maximum="$(var.ProductVersion)" IncludeMaximum='yes' />
       <UpgradeVersion OnlyDetect='yes' Property='NEWER_FOUND'
         Minimum="$(var.ProductVersion)" IncludeMinimum='no' />

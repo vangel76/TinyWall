@@ -64,6 +64,10 @@ namespace pylorak.TinyWall
 
     public static class SerializationHelper
     {
+        internal const int MaxPipeMessageBytes = 1024 * 1024;
+        private static readonly byte[] ProtectedFileMagic = Encoding.ASCII.GetBytes("TWCFG2\0");
+        private static readonly byte[] ProtectedFileEntropy = Encoding.UTF8.GetBytes("TinyWall.ServerConfiguration.v2");
+
         public static byte[] Serialize<T>(T obj) where T : ISerializable<T>
         {
             return JsonSerializer.SerializeToUtf8Bytes(obj, obj.GetJsonTypeInfo());
@@ -91,6 +95,8 @@ namespace pylorak.TinyWall
             // byte-array first.
 
             var utf8Bytes = Serialize(obj);
+            if (utf8Bytes.Length > MaxPipeMessageBytes)
+                throw new InvalidDataException($"Pipe message exceeds {MaxPipeMessageBytes} bytes.");
             //string dbg = System.Text.Encoding.UTF8.GetString(utf8Bytes);
             pipe.Write(utf8Bytes, 0, utf8Bytes.Length);
             pipe.Flush();
@@ -124,6 +130,9 @@ namespace pylorak.TinyWall
 
                 if (pipeClosed)
                     throw new IOException("Pipe closed.");
+
+                if (len < 0 || memoryStream.Length + len > MaxPipeMessageBytes)
+                    throw new InvalidDataException($"Pipe message exceeds {MaxPipeMessageBytes} bytes.");
 
                 memoryStream.Write(buf, 0, len);
                 timeout_ms = 1000;
@@ -161,6 +170,52 @@ namespace pylorak.TinyWall
                 Serialize(stream, obj);
             }
             fileUpdater.Commit();
+        }
+
+        public static T DeserializeFromProtectedFile<T>(string filepath, T defInstance) where T : ISerializable<T>
+        {
+            byte[] envelope = File.ReadAllBytes(filepath);
+            if (envelope.Length <= ProtectedFileMagic.Length)
+                throw new InvalidDataException("Protected configuration is truncated.");
+            for (int i = 0; i < ProtectedFileMagic.Length; ++i)
+            {
+                if (envelope[i] != ProtectedFileMagic[i])
+                    throw new InvalidDataException("Protected configuration header is invalid.");
+            }
+
+            byte[] protectedBytes = new byte[envelope.Length - ProtectedFileMagic.Length];
+            Buffer.BlockCopy(envelope, ProtectedFileMagic.Length, protectedBytes, 0, protectedBytes.Length);
+            byte[] clearBytes = ProtectedData.Unprotect(protectedBytes, ProtectedFileEntropy, DataProtectionScope.CurrentUser);
+            try
+            {
+                return Deserialize(clearBytes, defInstance);
+            }
+            finally
+            {
+                Array.Clear(clearBytes, 0, clearBytes.Length);
+            }
+        }
+
+        public static void SerializeToProtectedFile<T>(T obj, string filepath) where T : ISerializable<T>
+        {
+            byte[] clearBytes = Serialize(obj);
+            try
+            {
+                byte[] protectedBytes = ProtectedData.Protect(clearBytes, ProtectedFileEntropy, DataProtectionScope.CurrentUser);
+                using var fileUpdater = new AtomicFileUpdater(filepath);
+                using (var stream = new FileStream(fileUpdater.TemporaryFilePath, FileMode.Create, FileAccess.Write, FileShare.None))
+                {
+                    stream.Write(ProtectedFileMagic, 0, ProtectedFileMagic.Length);
+                    stream.Write(protectedBytes, 0, protectedBytes.Length);
+                    stream.Flush(true);
+                }
+                fileUpdater.Commit();
+                Array.Clear(protectedBytes, 0, protectedBytes.Length);
+            }
+            finally
+            {
+                Array.Clear(clearBytes, 0, clearBytes.Length);
+            }
         }
 
         public static T DeserializeFromEncryptedFile<T>(string filepath, string key, string iv, T defInst) where T : ISerializable<T>

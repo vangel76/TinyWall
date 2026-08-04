@@ -55,6 +55,14 @@ namespace pylorak.TinyWall
             [return: MarshalAs(UnmanagedType.Bool)]
             internal static extern bool GetNamedPipeClientProcessId(IntPtr Pipe, out ulong ClientProcessId);
 
+            [DllImport("kernel32.dll", SetLastError = true)]
+            [return: MarshalAs(UnmanagedType.Bool)]
+            internal static extern bool GetNamedPipeServerProcessId(IntPtr Pipe, out ulong ServerProcessId);
+
+            [DllImport("kernel32.dll", SetLastError = true)]
+            [return: MarshalAs(UnmanagedType.Bool)]
+            internal static extern bool SetDefaultDllDirectories(uint DirectoryFlags);
+
             [DllImport("Wer.dll", CharSet = CharSet.Unicode, PreserveSig = false)]
             internal static extern void WerAddExcludedApplication(
                 [MarshalAs(UnmanagedType.LPWStr)]
@@ -683,7 +691,10 @@ namespace pylorak.TinyWall
                     }
 
                     // Name of the current log file
-                    string logdir = Path.Combine(Utils.AppDataPath, "logs");
+                    string logRoot = logname == LOG_ID_SERVICE
+                        ? Utils.AppDataPath
+                        : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "TinyWall");
+                    string logdir = Path.Combine(logRoot, "logs");
                     string logfile = Path.Combine(logdir, $"{logname}.log");
 
                     if (!Directory.Exists(logdir))
@@ -727,6 +738,20 @@ namespace pylorak.TinyWall
         internal static void FlushDnsCache()
         {
             _ = SafeNativeMethods.DnsFlushResolverCache();
+        }
+
+        internal static void HardenDllSearchPath()
+        {
+            const uint LOAD_LIBRARY_SEARCH_APPLICATION_DIR = 0x00000200;
+            const uint LOAD_LIBRARY_SEARCH_USER_DIRS = 0x00000400;
+            const uint LOAD_LIBRARY_SEARCH_SYSTEM32 = 0x00000800;
+            if (!SafeNativeMethods.SetDefaultDllDirectories(
+                LOAD_LIBRARY_SEARCH_APPLICATION_DIR |
+                LOAD_LIBRARY_SEARCH_USER_DIRS |
+                LOAD_LIBRARY_SEARCH_SYSTEM32))
+            {
+                throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error(), "Could not harden DLL search path.");
+            }
         }
 
         internal static string AppDataPath

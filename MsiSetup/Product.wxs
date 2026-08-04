@@ -9,7 +9,7 @@
   <?define Description="A non-intrusive firewall solution." ?>
   <?define ProductURL="http://tinywall.pados.hu" ?>
   <?define ReleaseNotesURL="https://raw.githubusercontent.com/pylorak/TinyWall/refs/heads/master/Changelog.txt" ?>
-  <?define ProductVersion="!(bind.fileVersion.TinyWallEXE)" ?>
+  <?define ProductVersion="3.6.0" ?>
   <?define OldestUpgradeableVersion="3.0.0.0" ?>
 
   <!-- Architecture selection -->
@@ -47,6 +47,19 @@
     <Property Id="ARPNOREPAIR" Value="yes" Secure="yes" /> 
     <CustomAction Id="SetARPINSTALLLOCATION" Property="ARPINSTALLLOCATION" Value="[INSTALLDIR]" />
 
+    <!-- Recover from an interrupted install that left an unregistered service/process behind. -->
+    <Property Id="EXISTING_TINYWALL_SERVICE" Secure="yes">
+      <RegistrySearch Id="ExistingTinyWallServiceSearch" Root="HKLM" Key="SYSTEM\CurrentControlSet\Services\TinyWall" Name="ImagePath" Type="raw" />
+    </Property>
+    <util:CloseApplication Id="CloseOrphanedTinyWall"
+                           Target="TinyWall.exe"
+                           Description="TinyWall must be stopped before setup can replace its files."
+                           CloseMessage="yes"
+                           ElevatedCloseMessage="yes"
+                           Timeout="30"
+                           TerminateProcess="1"
+                           RebootPrompt="no"><![CDATA[EXISTING_TINYWALL_SERVICE AND NOT Installed AND NOT OLDER_UPGRADEABLE_FOUND]]></util:CloseApplication>
+
     <!-- Disable use of "Files in Use" dialogs, we manage that ourself over custom actions -->
     <Property Id="MSIRESTARTMANAGERCONTROL" Value="Disable" />
 
@@ -69,12 +82,12 @@
       <ComponentRef Id='MainExecutable' />
       <ComponentRef Id='MainExecutableConfig' />
       <ComponentRef Id='ProgramMenuDir' />
-      <ComponentRef Id='RemoveAppDataDir' />
       <ComponentRef Id='RegistryKeys' />
       <ComponentRef Id='License' />
       <ComponentRef Id='Attributions' />
       <ComponentRef Id='Database' />
       <ComponentRef Id='hosts' />
+      <ComponentRef Id='SecureAppDataDir' />
       <ComponentGroupRef Id='Dependencies' />
       <ComponentGroupRef Id='Localizations' />
       <ComponentGroupRef Id='Documentation' />
@@ -290,16 +303,18 @@
       <!-- ProgramData -->
       <Directory Id="CommonAppDataFolder" Name="CommonAppData">
         <Directory Id="AppDataDir" Name="TinyWall">
+          <Component Id="SecureAppDataDir" Guid="{B76554DA-6456-41E7-9DAA-B40380D2B731}" Win64="$(var.Win64)">
+            <CreateFolder>
+              <util:PermissionEx User="SYSTEM" GenericAll="yes" />
+              <util:PermissionEx User="Administrators" GenericAll="yes" />
+              <util:PermissionEx User="Users" GenericRead="yes" GenericExecute="yes" />
+            </CreateFolder>
+          </Component>
           <Component Id="Database" Guid="{669B4911-0B8E-4AC6-8319-41511DF94626}" Win64="$(var.Win64)">
             <File Id="DatabaseJson" Source="Sources\CommonAppData\TinyWall\profiles.json" Vital="yes" KeyPath="yes" />
           </Component>
           <Component Id="hosts" Guid="{3AF39B32-B459-4A47-860F-B4E679712BD8}" Win64="$(var.Win64)">
             <File Id="HostsBCK" Source="Sources\CommonAppData\TinyWall\hosts.bck" Vital="yes" KeyPath="yes" />
-          </Component>
-          <Component Id="RemoveAppDataDir" Guid="{EE339191-7EC0-4F07-AF89-6527658FC9D7}" Win64="$(var.Win64)" Transitive="yes">
-            <RemoveFile Id="AppDataDirFiles" On='install' Name='*' />
-            <RemoveFolder Id="AppDataDirFolder" On='install' />
-            <Condition><![CDATA[NOT OLDER_UPGRADEABLE_FOUND]]></Condition>
           </Component>
         </Directory>
       </Directory>

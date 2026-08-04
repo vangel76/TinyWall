@@ -8,6 +8,7 @@ using System.Net;
 using System.Net.NetworkInformation;
 using System.Management;
 using System.Threading;
+using System.Security.AccessControl;
 using pylorak.Windows;
 using pylorak.Windows.Services;
 using pylorak.Windows.WFP;
@@ -30,6 +31,15 @@ namespace pylorak.TinyWall
         }
 
         private static readonly Guid TINYWALL_PROVIDER_KEY = new("{66CA412C-4453-4F1E-A973-C16E433E34D0}");
+        private static readonly byte[] WfpObjectSecurityDescriptor = CreateWfpObjectSecurityDescriptor();
+
+        private static byte[] CreateWfpObjectSecurityDescriptor()
+        {
+            var descriptor = new RawSecurityDescriptor("O:SYG:SYD:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GR;;;BU)");
+            var bytes = new byte[descriptor.BinaryLength];
+            descriptor.GetBinaryForm(bytes, 0);
+            return bytes;
+        }
 
         private readonly BlockingCollection<TwRequest> Q = new(32);
         private readonly PipeServerEndpoint ServerPipe;
@@ -38,8 +48,17 @@ namespace pylorak.TinyWall
         private readonly CircularBuffer<FirewallLogEntry> FirewallLogEntries = new(500);
         private readonly FileLocker FileLocker = new();
         private readonly HostsFileManager HostsFileManager = new();
-        private DateTime LastControllerCommandTime = DateTime.Now;
         private DateTime LastRuleReloadTime = DateTime.Now;
+        private readonly object ClientAuthorizationLock = new();
+        private readonly Dictionary<string, DateTime> UnlockedClients = new(StringComparer.Ordinal);
+        private readonly Dictionary<string, UnlockAttemptState> UnlockAttempts = new(StringComparer.Ordinal);
+        private static readonly TimeSpan ClientUnlockDuration = TimeSpan.FromMinutes(10);
+
+        private sealed class UnlockAttemptState
+        {
+            internal int Failures;
+            internal DateTime RetryAfterUtc;
+        }
 
         // Context needed for learning mode
         private readonly FirewallLogWatcher LogWatcher = new();
@@ -58,6 +77,8 @@ namespace pylorak.TinyWall
         private readonly ServerState VisibleState = new();
 
         private readonly Engine WfpEngine = new("TinyWall Session", "", FWPM_SESSION_FLAGS.None, 5000);
+        private HashSet<Guid> ExpectedWfpFilterKeys = new();
+        private List<Guid>? CoreFilterKeysBeingInstalled;
         private readonly ManagementEventWatcher ProcessStartWatcher = new(new WqlEventQuery("SELECT * FROM Win32_ProcessStartTrace"));
         private readonly EventMerger RuleReloadEventMerger = new(1000);
 
@@ -145,6 +166,8 @@ namespace pylorak.TinyWall
                         rules.Add(def);
                         break;
                     }
+                default:
+                    throw new InvalidOperationException($"Invalid firewall mode: {VisibleState.Mode}.");
             }
 
             if (needUserRules)
@@ -298,11 +321,7 @@ namespace pylorak.TinyWall
                 // Add new rules
                 foreach (RuleDef r in rules)
                 {
-                    try
-                    {
-                        ConstructFilter(r);
-                    }
-                    catch { }
+                    ConstructFilter(r);
                 }
 
                 // Built-in protections
@@ -336,6 +355,9 @@ namespace pylorak.TinyWall
                 ChildInheritedSubjectExes.Clear();
                 rules.AddRange(AssembleActiveRules(rawSocketExceptions));
 
+                if (ModeRequiresDefaultBlock(VisibleState.Mode) && !HasDefaultBlockRule(rules))
+                    throw new InvalidOperationException("Refusing to install firewall policy without a default block rule.");
+
                 try
                 {
                     if (ChildInheritance.Count > 0)
@@ -352,45 +374,203 @@ namespace pylorak.TinyWall
 
             timer.NewSubTask("WFP transaction acquire");
             using Transaction trx = WfpEngine.BeginTransaction();
-            timer.NewSubTask("WFP preparation");
-            // Remove all existing WFP objects
-            DeleteWfpObjects(WfpEngine, true);
-
-            // Install provider
-            var provider = new FWPM_PROVIDER0();
-            provider.displayData.name = "Karoly Pados";
-            provider.displayData.description = "TinyWall Provider";
-            provider.serviceName = TinyWallService.SERVICE_NAME;
-            provider.flags = FWPM_PROVIDER_FLAGS.FWPM_PROVIDER_FLAG_PERSISTENT;
-            provider.providerKey = TINYWALL_PROVIDER_KEY;
-            var providerKey = WfpEngine.RegisterProvider(ref provider);
-            Debug.Assert(TINYWALL_PROVIDER_KEY == providerKey);
-
-            // Install sublayers
-            var layerKeys = (LayerKeyEnum[])Enum.GetValues(typeof(LayerKeyEnum));
-            foreach (var layer in layerKeys)
+            var newCoreFilterKeys = new List<Guid>();
+            CoreFilterKeysBeingInstalled = newCoreFilterKeys;
+            try
             {
-                var slKey = GetSublayerKey(layer);
-                using var wfpSublayer = new Sublayer($"TinyWall Sublayer for {layer}");
-                wfpSublayer.Weight = ushort.MaxValue >> 4;
-                wfpSublayer.SublayerKey = slKey;
-                wfpSublayer.ProviderKey = TINYWALL_PROVIDER_KEY;
-                wfpSublayer.Flags = FWPM_SUBLAYER_FLAGS.FWPM_SUBLAYER_FLAG_PERSISTENT;
-                WfpEngine.RegisterSublayer(wfpSublayer);
+                timer.NewSubTask("WFP preparation");
+                // Remove all existing WFP objects
+                DeleteWfpObjects(WfpEngine, true);
+
+                // Install provider
+                var provider = new FWPM_PROVIDER0();
+                provider.displayData.name = "Karoly Pados";
+                provider.displayData.description = "TinyWall Provider";
+                provider.serviceName = TinyWallService.SERVICE_NAME;
+                provider.flags = FWPM_PROVIDER_FLAGS.FWPM_PROVIDER_FLAG_PERSISTENT;
+                provider.providerKey = TINYWALL_PROVIDER_KEY;
+                var providerKey = WfpEngine.RegisterProvider(ref provider, WfpObjectSecurityDescriptor);
+                Debug.Assert(TINYWALL_PROVIDER_KEY == providerKey);
+
+                // Install sublayers
+                var layerKeys = (LayerKeyEnum[])Enum.GetValues(typeof(LayerKeyEnum));
+                foreach (var layer in layerKeys)
+                {
+                    var slKey = GetSublayerKey(layer);
+                    using var wfpSublayer = new Sublayer($"TinyWall Sublayer for {layer}");
+                    wfpSublayer.Weight = ushort.MaxValue >> 4;
+                    wfpSublayer.SublayerKey = slKey;
+                    wfpSublayer.ProviderKey = TINYWALL_PROVIDER_KEY;
+                    wfpSublayer.Flags = FWPM_SUBLAYER_FLAGS.FWPM_SUBLAYER_FLAG_PERSISTENT;
+                    WfpEngine.RegisterSublayer(wfpSublayer, WfpObjectSecurityDescriptor);
+                }
+
+                // Add standard protections
+                if (VisibleState.Mode != FirewallMode.Disabled)
+                {
+                    InstallPortScanProtection();
+                    InstallRawSocketBlocks();
+                }
+
+                timer.NewSubTask("Installing rules");
+                InstallRules(rules, rawSocketExceptions, false);
+
+                timer.NewSubTask("WFP transaction commit");
+                trx.Commit();
+
+                HashSet<Guid> actualFilterKeys = GetInstalledWfpFilterKeys();
+                if (newCoreFilterKeys.Count == 0 || !actualFilterKeys.IsSupersetOf(newCoreFilterKeys))
+                    throw new InvalidOperationException("WFP policy verification failed: registered TinyWall filters are missing.");
+                ExpectedWfpFilterKeys = new HashSet<Guid>(newCoreFilterKeys);
+            }
+            finally
+            {
+                CoreFilterKeysBeingInstalled = null;
+            }
+        }
+
+        internal static bool IsOperationalMode(FirewallMode mode)
+        {
+            return mode == FirewallMode.Normal ||
+                   mode == FirewallMode.BlockAll ||
+                   mode == FirewallMode.AllowOutgoing ||
+                   mode == FirewallMode.Disabled ||
+                   mode == FirewallMode.Learning;
+        }
+
+        internal static bool IsSafeStartupMode(FirewallMode mode)
+        {
+            return mode == FirewallMode.Normal ||
+                   mode == FirewallMode.BlockAll ||
+                   mode == FirewallMode.AllowOutgoing;
+        }
+
+        private bool IsClientUnlocked(PipeClientIdentity? clientIdentity, bool refresh = false)
+        {
+            if (!PasswordLock.HasPassword)
+                return true;
+            if (clientIdentity is null)
+                return false;
+
+            lock (ClientAuthorizationLock)
+            {
+                if (!UnlockedClients.TryGetValue(clientIdentity.SecurityKey, out DateTime validUntilUtc) || validUntilUtc <= DateTime.UtcNow)
+                {
+                    UnlockedClients.Remove(clientIdentity.SecurityKey);
+                    return false;
+                }
+
+                if (refresh)
+                    UnlockedClients[clientIdentity.SecurityKey] = DateTime.UtcNow + ClientUnlockDuration;
+                return true;
+            }
+        }
+
+        private bool TryUnlockClient(PipeClientIdentity clientIdentity, string password, out bool needsUpgrade)
+        {
+            needsUpgrade = false;
+            lock (ClientAuthorizationLock)
+            {
+                if (UnlockAttempts.TryGetValue(clientIdentity.RateLimitKey, out UnlockAttemptState attempt) && attempt.RetryAfterUtc > DateTime.UtcNow)
+                    return false;
             }
 
-            // Add standard protections
-            if (VisibleState.Mode != FirewallMode.Disabled)
+            bool success = PasswordLock.Verify(password, out needsUpgrade);
+            lock (ClientAuthorizationLock)
             {
-                InstallPortScanProtection();
-                InstallRawSocketBlocks();
+                if (success)
+                {
+                    UnlockAttempts.Remove(clientIdentity.RateLimitKey);
+                    UnlockedClients[clientIdentity.SecurityKey] = DateTime.UtcNow + ClientUnlockDuration;
+                    return true;
+                }
+
+                if (!UnlockAttempts.TryGetValue(clientIdentity.RateLimitKey, out UnlockAttemptState attempt))
+                {
+                    attempt = new UnlockAttemptState();
+                    UnlockAttempts.Add(clientIdentity.RateLimitKey, attempt);
+                }
+                attempt.Failures = Math.Min(attempt.Failures + 1, 10);
+                attempt.RetryAfterUtc = DateTime.UtcNow + TimeSpan.FromSeconds(Math.Min(30, 1 << Math.Min(attempt.Failures - 1, 5)));
+                return false;
+            }
+        }
+
+        private void LockClient(PipeClientIdentity? clientIdentity)
+        {
+            if (clientIdentity is null)
+                return;
+            lock (ClientAuthorizationLock)
+                UnlockedClients.Remove(clientIdentity.SecurityKey);
+        }
+
+        private void ClearClientAuthorizations(PipeClientIdentity? keepUnlocked = null)
+        {
+            lock (ClientAuthorizationLock)
+            {
+                UnlockedClients.Clear();
+                UnlockAttempts.Clear();
+                if (keepUnlocked is not null && PasswordLock.HasPassword)
+                    UnlockedClients[keepUnlocked.SecurityKey] = DateTime.UtcNow + ClientUnlockDuration;
+            }
+        }
+
+        private void ExpireClientAuthorizations()
+        {
+            lock (ClientAuthorizationLock)
+            {
+                DateTime now = DateTime.UtcNow;
+                var expired = new List<string>();
+                foreach (var pair in UnlockedClients)
+                {
+                    if (pair.Value <= now)
+                        expired.Add(pair.Key);
+                }
+                foreach (string key in expired)
+                    UnlockedClients.Remove(key);
+            }
+        }
+
+        private static bool ModeRequiresDefaultBlock(FirewallMode mode)
+        {
+            return mode == FirewallMode.Normal ||
+                   mode == FirewallMode.BlockAll ||
+                   mode == FirewallMode.AllowOutgoing;
+        }
+
+        private static bool HasDefaultBlockRule(List<RuleDef> rules)
+        {
+            foreach (RuleDef rule in rules)
+            {
+                if (string.IsNullOrEmpty(rule.Application) &&
+                    string.IsNullOrEmpty(rule.ServiceName) &&
+                    string.IsNullOrEmpty(rule.AppContainerSid) &&
+                    rule.Action == RuleAction.Block &&
+                    rule.Direction == RuleDirection.InOut &&
+                    rule.Protocol == Protocol.Any &&
+                    rule.Weight == (ulong)FilterWeights.DefaultBlock)
+                    return true;
             }
 
-            timer.NewSubTask("Installing rules");
-            InstallRules(rules, rawSocketExceptions, false);
+            return false;
+        }
 
-            timer.NewSubTask("WFP transaction commit");
-            trx.Commit();
+        private HashSet<Guid> GetInstalledWfpFilterKeys()
+        {
+            var keys = new HashSet<Guid>();
+            foreach (LayerKeyEnum layer in (LayerKeyEnum[])Enum.GetValues(typeof(LayerKeyEnum)))
+            {
+                using var filters = WfpEngine.EnumerateFilterKeys(TINYWALL_PROVIDER_KEY, GetLayerKey(layer));
+                foreach (Guid key in filters)
+                    keys.Add(key);
+            }
+
+            return keys;
+        }
+
+        private bool IsWfpPolicyHealthy()
+        {
+            return ExpectedWfpFilterKeys.Count > 0 && GetInstalledWfpFilterKeys().IsSupersetOf(ExpectedWfpFilterKeys);
         }
 
         private enum LayerKeyEnum
@@ -457,17 +637,14 @@ namespace pylorak.TinyWall
 
         private void InstallWfpFilter(Filter f)
         {
-            try
-            {
-                f.FilterKey = Guid.NewGuid();
-                f.Flags = FilterFlags.FWPM_FILTER_FLAG_PERSISTENT;
-                WfpEngine.RegisterFilter(f);
+            f.FilterKey = Guid.NewGuid();
+            f.Flags = FilterFlags.FWPM_FILTER_FLAG_PERSISTENT;
+            WfpEngine.RegisterFilter(f, WfpObjectSecurityDescriptor);
+            CoreFilterKeysBeingInstalled?.Add(f.FilterKey);
 
-                f.FilterKey = Guid.NewGuid();
-                f.Flags = FilterFlags.FWPM_FILTER_FLAG_BOOTTIME;
-                WfpEngine.RegisterFilter(f);
-            }
-            catch { }
+            f.FilterKey = Guid.NewGuid();
+            f.Flags = FilterFlags.FWPM_FILTER_FLAG_BOOTTIME;
+            WfpEngine.RegisterFilter(f, WfpObjectSecurityDescriptor);
         }
 
         private void ConstructFilter(RuleDef r, LayerKeyEnum layer)
@@ -705,21 +882,17 @@ namespace pylorak.TinyWall
         private void InstallWsl2Filters(bool permit)
         {
             const string ifAlias = "vEthernet (WSL)";
-            try
+            if (LocalInterfaceCondition.InterfaceAliasExists(ifAlias))
             {
-                if (LocalInterfaceCondition.InterfaceAliasExists(ifAlias))
-                {
-                    InstallWsl2Filters(permit, ifAlias, LayerKeyEnum.FWPM_LAYER_ALE_AUTH_CONNECT_V4);
-                    InstallWsl2Filters(permit, ifAlias, LayerKeyEnum.FWPM_LAYER_ALE_AUTH_CONNECT_V6);
-                    InstallWsl2Filters(permit, ifAlias, LayerKeyEnum.FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4);
-                    InstallWsl2Filters(permit, ifAlias, LayerKeyEnum.FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6);
-                    InstallWsl2Filters(permit, ifAlias, LayerKeyEnum.FWPM_LAYER_OUTBOUND_ICMP_ERROR_V4);
-                    InstallWsl2Filters(permit, ifAlias, LayerKeyEnum.FWPM_LAYER_OUTBOUND_ICMP_ERROR_V6);
-                    InstallWsl2Filters(permit, ifAlias, LayerKeyEnum.FWPM_LAYER_INBOUND_ICMP_ERROR_V4);
-                    InstallWsl2Filters(permit, ifAlias, LayerKeyEnum.FWPM_LAYER_INBOUND_ICMP_ERROR_V6);
-                }
+                InstallWsl2Filters(permit, ifAlias, LayerKeyEnum.FWPM_LAYER_ALE_AUTH_CONNECT_V4);
+                InstallWsl2Filters(permit, ifAlias, LayerKeyEnum.FWPM_LAYER_ALE_AUTH_CONNECT_V6);
+                InstallWsl2Filters(permit, ifAlias, LayerKeyEnum.FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4);
+                InstallWsl2Filters(permit, ifAlias, LayerKeyEnum.FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6);
+                InstallWsl2Filters(permit, ifAlias, LayerKeyEnum.FWPM_LAYER_OUTBOUND_ICMP_ERROR_V4);
+                InstallWsl2Filters(permit, ifAlias, LayerKeyEnum.FWPM_LAYER_OUTBOUND_ICMP_ERROR_V6);
+                InstallWsl2Filters(permit, ifAlias, LayerKeyEnum.FWPM_LAYER_INBOUND_ICMP_ERROR_V4);
+                InstallWsl2Filters(permit, ifAlias, LayerKeyEnum.FWPM_LAYER_INBOUND_ICMP_ERROR_V6);
             }
-            catch { }
         }
 
         private void InstallWsl2Filters(bool permit, string ifAlias, LayerKeyEnum layer)
@@ -751,30 +924,26 @@ namespace pylorak.TinyWall
         {
             foreach (var subj in rawSocketExceptions)
             {
-                try
-                {
-                    using var conditions = new FilterConditionList();
-                    if (!Utils.IsNullOrEmpty(subj.Application))
-                        conditions.Add(new AppIdFilterCondition(subj.Application, false, true));
-                    if (!Utils.IsNullOrEmpty(subj.ServiceName))
-                        conditions.Add(new ServiceNameFilterCondition(subj.ServiceName));
-                    if (conditions.Count == 0)
-                        continue;
+                using var conditions = new FilterConditionList();
+                if (!Utils.IsNullOrEmpty(subj.Application))
+                    conditions.Add(new AppIdFilterCondition(subj.Application, false, true));
+                if (!Utils.IsNullOrEmpty(subj.ServiceName))
+                    conditions.Add(new ServiceNameFilterCondition(subj.ServiceName));
+                if (conditions.Count == 0)
+                    continue;
 
-                    using var f = new Filter(
-                        "Raw socket permit",
-                        string.Empty,
-                        TINYWALL_PROVIDER_KEY,
-                        FilterActions.FWP_ACTION_PERMIT,
-                        (ulong)FilterWeights.RawSocketPermit,
-                        conditions
-                    );
-                    f.LayerKey = GetLayerKey(layer);
-                    f.SublayerKey = GetSublayerKey(layer);
+                using var f = new Filter(
+                    "Raw socket permit",
+                    string.Empty,
+                    TINYWALL_PROVIDER_KEY,
+                    FilterActions.FWP_ACTION_PERMIT,
+                    (ulong)FilterWeights.RawSocketPermit,
+                    conditions
+                );
+                f.LayerKey = GetLayerKey(layer);
+                f.SublayerKey = GetSublayerKey(layer);
 
-                    InstallWfpFilter(f);
-                }
-                catch { }
+                InstallWfpFilter(f);
             }
         }
 
@@ -895,6 +1064,12 @@ namespace pylorak.TinyWall
 
         private static void GetRulesForException(FirewallExceptionV3 ex, List<RuleDef> results, List<RuleDef> rawSocketExceptions, ulong permitWeight, ulong blockWeight)
         {
+            if (ex.Subject is ExecutableSubject executable && !executable.MatchesCapturedIdentity())
+            {
+                Utils.Log($"Skipping firewall exception for changed executable identity: {executable.ExecutablePath}", Utils.LOG_ID_SERVICE);
+                return;
+            }
+
             if (ex.Id == Guid.Empty)
             {
                 // Do not let the service crash if a rule cannot be constructed 
@@ -1028,12 +1203,28 @@ namespace pylorak.TinyWall
         {
             try
             {
-                return ServerConfiguration.Load(ConfigSavePath);
+                ServerConfiguration config = ServerConfiguration.Load(ConfigSavePath);
+                if (!IsSafeStartupMode(config.StartupMode))
+                {
+                    Utils.Log($"Invalid startup firewall mode '{config.StartupMode}'. Falling back to BlockAll.", Utils.LOG_ID_SERVICE);
+                    config.StartupMode = FirewallMode.BlockAll;
+                }
+                config.ValidateForService();
+                if (config.CaptureExecutableIdentities())
+                    config.Save(ConfigSavePath);
+                return config;
             }
-            catch { }
+            catch (Exception ex)
+            {
+                Utils.LogException(ex, Utils.LOG_ID_SERVICE);
+            }
 
             // Load from file failed, prepare default config instead
-            var ret = new ServerConfiguration { ActiveProfileName = Resources.Messages.Default };
+            var ret = new ServerConfiguration
+            {
+                ActiveProfileName = Resources.Messages.Default,
+                StartupMode = FirewallMode.BlockAll
+            };
 
             // Allow recommended exceptions
             DatabaseClasses.AppDatabase db = GlobalInstances.AppDatabase;
@@ -1044,6 +1235,8 @@ namespace pylorak.TinyWall
                     ret.ActiveProfile.SpecialExceptions.Add(app.Name);
                 }
             }
+
+            ret.ValidateForService();
 
             return ret;
         }
@@ -1325,7 +1518,7 @@ namespace pylorak.TinyWall
             return config_changed;
         }
 
-        private TwMessage ProcessCmd(TwMessage req)
+        private TwMessage ProcessCmd(TwMessage req, PipeClientIdentity? clientIdentity = null)
         {
             switch (req.Type)
             {
@@ -1337,12 +1530,19 @@ namespace pylorak.TinyWall
                 case MessageType.IS_LOCKED:
                     {
                         var args = (TwMessageIsLocked)req;
-                        return args.CreateResponse(PasswordLock.Locked);
+                        return args.CreateResponse(!IsClientUnlocked(clientIdentity));
                     }
                 case MessageType.MODE_SWITCH:
                     {
                         var args = (TwMessageModeSwitch)req;
                         FirewallMode newMode = args.Mode;
+
+                        if (!IsOperationalMode(newMode))
+                            return TwMessageError.Instance;
+
+                        FirewallMode oldMode = VisibleState.Mode;
+                        FirewallMode oldStartupMode = ActiveConfig.Service.StartupMode;
+                        bool oldLearningEnabled = LogWatcher.Enabled;
 
                         try
                         {
@@ -1355,20 +1555,35 @@ namespace pylorak.TinyWall
                             return TwMessageError.Instance;
                         }
 
-                        bool save_needed = CommitLearnedRules();
-                        VisibleState.Mode = newMode;
-                        if ((ActiveConfig.Service.StartupMode != VisibleState.Mode) &&
-                            (VisibleState.Mode != FirewallMode.Disabled) &&
-                            (VisibleState.Mode != FirewallMode.Learning) )
+                        try
                         {
-                            ActiveConfig.Service.StartupMode = VisibleState.Mode;
-                            save_needed = true;
-                        }
-                        if (save_needed)
-                            ActiveConfig.Service.Save(ConfigSavePath);
+                            bool save_needed = CommitLearnedRules();
+                            VisibleState.Mode = newMode;
+                            if ((ActiveConfig.Service.StartupMode != VisibleState.Mode) &&
+                                (VisibleState.Mode != FirewallMode.Disabled) &&
+                                (VisibleState.Mode != FirewallMode.Learning))
+                            {
+                                ActiveConfig.Service.StartupMode = VisibleState.Mode;
+                                save_needed = true;
+                            }
 
-                        InstallFirewallRules();
-                        return args.CreateResponse(VisibleState.Mode);
+                            ActiveConfig.Service.ValidateForService();
+                            InstallFirewallRules();
+                            if (save_needed)
+                                ActiveConfig.Service.Save(ConfigSavePath);
+
+                            return args.CreateResponse(VisibleState.Mode);
+                        }
+                        catch (Exception ex)
+                        {
+                            Utils.LogException(ex, Utils.LOG_ID_SERVICE);
+                            VisibleState.Mode = oldMode;
+                            ActiveConfig.Service.StartupMode = oldStartupMode;
+                            LogWatcher.Enabled = oldLearningEnabled;
+                            try { InstallFirewallRules(); }
+                            catch (Exception rollbackEx) { Utils.LogException(rollbackEx, Utils.LOG_ID_SERVICE); }
+                            return TwMessageError.Instance;
+                        }
                     }
                 case MessageType.PUT_SETTINGS:
                     {
@@ -1377,21 +1592,35 @@ namespace pylorak.TinyWall
                         bool warning = (args.Changeset != GlobalInstances.ServerChangeset);
                         if (!warning)
                         {
+                            ServerConfiguration oldConfig = ActiveConfig.Service;
                             try
                             {
-                                GlobalInstances.ServerChangeset = Guid.NewGuid();
-                                ActiveConfig.Service = args.Config;
-                                ActiveConfig.Service.Save(ConfigSavePath);
+                                ServerConfiguration candidate = Utils.DeepClone(args.Config);
+                                candidate.ValidateForService();
+                                ActiveConfig.Service = candidate;
                                 ReapplySettings();
                                 InstallFirewallRules();
+                                ActiveConfig.Service.Save(ConfigSavePath);
+                                GlobalInstances.ServerChangeset = Guid.NewGuid();
                             }
                             catch (Exception e)
                             {
                                 Utils.LogException(e, Utils.LOG_ID_SERVICE);
+                                ActiveConfig.Service = oldConfig;
+                                try
+                                {
+                                    ReapplySettings();
+                                    InstallFirewallRules();
+                                }
+                                catch (Exception rollbackEx)
+                                {
+                                    Utils.LogException(rollbackEx, Utils.LOG_ID_SERVICE);
+                                }
+                                return TwMessageError.Instance;
                             }
                         }
                         VisibleState.HasPassword = PasswordLock.HasPassword;
-                        VisibleState.Locked = PasswordLock.Locked;
+                        VisibleState.Locked = !IsClientUnlocked(clientIdentity);
                         return args.CreateResponse(GlobalInstances.ServerChangeset, ActiveConfig.Service, VisibleState, warning);
                     }
                 case MessageType.ADD_TEMPORARY_EXCEPTION:
@@ -1418,9 +1647,10 @@ namespace pylorak.TinyWall
                         if (args.Changeset != GlobalInstances.ServerChangeset)
                         {
                             VisibleState.HasPassword = PasswordLock.HasPassword;
-                            VisibleState.Locked = PasswordLock.Locked;
+                            VisibleState.Locked = !IsClientUnlocked(clientIdentity);
 
-                            var ret = args.CreateResponse(GlobalInstances.ServerChangeset, ActiveConfig.Service, Utils.DeepClone(VisibleState));
+                            ServerConfiguration? responseConfig = VisibleState.Locked ? null : ActiveConfig.Service;
+                            var ret = args.CreateResponse(GlobalInstances.ServerChangeset, responseConfig!, Utils.DeepClone(VisibleState));
                             VisibleState.ClientNotifs.Clear();
                             return ret;
                         }
@@ -1445,16 +1675,28 @@ namespace pylorak.TinyWall
                 case MessageType.UNLOCK:
                     {
                         var args = (TwMessageUnlock)req;
-                        bool success = PasswordLock.Unlock(args.Password);
+                        if (clientIdentity is null)
+                            return TwMessageError.Instance;
+
+                        bool success = TryUnlockClient(clientIdentity, args.Password, out bool needsUpgrade);
                         if (success)
+                        {
+                            if (needsUpgrade)
+                            {
+                                FileLocker.Unlock(PasswordLock.PasswordFilePath);
+                                try { PasswordLock.SetPass(args.Password); }
+                                finally { FileLocker.Lock(PasswordLock.PasswordFilePath, FileAccess.Read, FileShare.Read); }
+                            }
+                            GlobalInstances.ServerChangeset = Guid.NewGuid();
                             return args.CreateResponse();
+                        }
                         else
                             return TwMessageError.Instance;
                     }
                 case MessageType.LOCK:
                     {
                         var args = (TwMessageSimple)req;
-                        PasswordLock.Locked = true;
+                        LockClient(clientIdentity);
                         return args.CreateResponse();
                     }
                 case MessageType.GET_PROCESS_PATH:
@@ -1473,6 +1715,7 @@ namespace pylorak.TinyWall
                         try
                         {
                             PasswordLock.SetPass(args.Password);
+                            ClearClientAuthorizations(clientIdentity);
                             GlobalInstances.ServerChangeset = Guid.NewGuid();
                             return args.CreateResponse();
                         }
@@ -1502,10 +1745,12 @@ namespace pylorak.TinyWall
                         if (!WfpEngine.CollectNetEvents)
                             WfpEngine.CollectNetEvents = true;
 
-                        // Check for inactivity and lock if necessary
-                        if (DateTime.Now - LastControllerCommandTime > TimeSpan.FromMinutes(10))
+                        ExpireClientAuthorizations();
+
+                        if (!IsWfpPolicyHealthy())
                         {
-                            Q.Add(new TwRequest(TwMessageSimple.CreateRequest(MessageType.LOCK)));
+                            Utils.Log("TinyWall WFP policy health check failed. Reinstalling filters.", Utils.LOG_ID_SERVICE);
+                            rule_reload_needed = true;
                         }
 
                         if (PruneExpiredRules())
@@ -1643,16 +1888,9 @@ namespace pylorak.TinyWall
 
         public TinyWallServer()
         {
-            // Make sure the very-first command is a REINIT
-            Q.Add(new TwRequest(TwMessageSimple.CreateRequest(MessageType.REINIT)));
-
             // Fire up file protections as soon as possible
             FileLocker.Lock(DatabaseClasses.AppDatabase.DBPath, FileAccess.Read, FileShare.Read);
             FileLocker.Lock(PasswordLock.PasswordFilePath, FileAccess.Read, FileShare.Read);
-
-            // Lock configuration if we have a password
-            if (PasswordLock.HasPassword)
-                PasswordLock.Locked = true;
 
             LogWatcher.NewLogEntry += (sender, entry) => AutoLearnLogEntry(entry);
             MinuteTimer = new Timer(new TimerCallback(TimerCallback), null, Timeout.Infinite, Timeout.Infinite);
@@ -1669,7 +1907,9 @@ namespace pylorak.TinyWall
         public void Run(ServiceBase service)
         {
             using var timer = new HierarchicalStopwatch("Service Run()");
+            InitFirewall();
             using var WinDefFirewall = new WindowsFirewall();
+            WindowsFirewall.ActivateCompatibilityRules();
             using var NetworkInterfaceWatcher = new IpInterfaceWatcher();
             using var DisplayOffSubscription = SafeHandlePowerSettingNotification.Create(service.ServiceHandle, PowerSetting.GUID_CONSOLE_DISPLAY_STATE, DeviceNotifFlags.DEVICE_NOTIFY_SERVICE_HANDLE);
             using var DeviceNotification = SafeHandleDeviceNotification.Create(service.ServiceHandle, DeviceInterfaceClass.GUID_DEVINTERFACE_VOLUME, DeviceNotifFlags.DEVICE_NOTIFY_SERVICE_HANDLE);
@@ -1710,7 +1950,7 @@ namespace pylorak.TinyWall
                 timer.NewSubTask($"Message {req.Request.Type}");
                 try
                 {
-                    req.Response = ProcessCmd(req.Request);
+                    req.Response = ProcessCmd(req.Request, req.ClientIdentity);
                 }
                 catch (Exception e)
                 {
@@ -1881,29 +2121,36 @@ namespace pylorak.TinyWall
         }
 
         // Entry point for thread that listens to commands from the controller application.
-        private TwMessage PipeServerDataReceived(TwMessage reqMsg)
+        private TwMessage PipeServerDataReceived(TwMessage reqMsg, PipeClientIdentity clientIdentity)
         {
-            if (((int)reqMsg.Type > 2047) && PasswordLock.Locked)
+            if (!IsAllowedPipeCommand(reqMsg.Type))
+                return TwMessageError.Instance;
+
+            bool mayRunWhileLocked = reqMsg.Type == MessageType.IS_LOCKED ||
+                                     reqMsg.Type == MessageType.UNLOCK ||
+                                     reqMsg.Type == MessageType.GET_SETTINGS;
+            if (!mayRunWhileLocked && !IsClientUnlocked(clientIdentity, true))
             {
-                // Notify that we need to be unlocked first
                 return TwMessageLocked.Instance;
             }
-            if (((int)reqMsg.Type > 4095))
-            {
-                // We cannot receive this from the client
-                return TwMessageError.Instance;
-            }
-            else
-            {
-                LastControllerCommandTime = DateTime.Now;
 
-                // Process and wait for response
-                var req = new TwRequest(reqMsg);
-                Q.Add(req);
+            var req = new TwRequest(reqMsg, clientIdentity);
+            Q.Add(req);
+            return req.Response;
+        }
 
-                // Send response back to pipe
-                return req.Response;
-            }
+        private static bool IsAllowedPipeCommand(MessageType type)
+        {
+            return type == MessageType.GET_SETTINGS ||
+                   type == MessageType.GET_PROCESS_PATH ||
+                   type == MessageType.READ_FW_LOG ||
+                   type == MessageType.IS_LOCKED ||
+                   type == MessageType.UNLOCK ||
+                   type == MessageType.MODE_SWITCH ||
+                   type == MessageType.PUT_SETTINGS ||
+                   type == MessageType.LOCK ||
+                   type == MessageType.SET_PASSPHRASE ||
+                   type == MessageType.STOP_SERVICE;
         }
 
         public void RequestStop()
@@ -1991,9 +2238,7 @@ namespace pylorak.TinyWall
         {
             this.AcceptedControls = ServiceAcceptedControl.SERVICE_ACCEPT_SHUTDOWN;
             this.AcceptedControls |= ServiceAcceptedControl.SERVICE_ACCEPT_POWEREVENT;
-#if DEBUG
             this.AcceptedControls |= ServiceAcceptedControl.SERVICE_ACCEPT_STOP;
-#endif
         }
 
         public override string ServiceName
@@ -2005,6 +2250,7 @@ namespace pylorak.TinyWall
         {
             try
             {
+                FileSystemHardening.SecureMachineDataDirectory();
                 using (Server = new TinyWallServer())
                 {
                     Server.Run(this);

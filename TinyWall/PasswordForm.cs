@@ -6,7 +6,7 @@ namespace pylorak.TinyWall
 {
     internal partial class PasswordForm : Form
     {
-        internal string PassHash { get; private set; } = string.Empty;
+        internal string Password { get; private set; } = string.Empty;
         private readonly DarkModeCS? DarkMode;
 
         internal PasswordForm()
@@ -21,7 +21,8 @@ namespace pylorak.TinyWall
 
         private void btnOK_Click(object sender, EventArgs e)
         {
-            PassHash = Hasher.HashString(txtPassphrase.Text);
+            Password = txtPassphrase.Text;
+            txtPassphrase.Clear();
             this.DialogResult = System.Windows.Forms.DialogResult.OK;
         }
 

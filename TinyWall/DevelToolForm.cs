@@ -46,12 +46,12 @@ namespace pylorak.TinyWall
             if (File.Exists(txtAssocExePath.Text))
             {
                 var exe = new ExecutableSubject(txtAssocExePath.Text);
-                var id = new DatabaseClasses.SubjectIdentity(exe) { AllowedSha1 = new List<string> { exe.HashSha1 } };
+                var id = new DatabaseClasses.SubjectIdentity(exe) { AllowedSha256 = new List<string> { Hasher.HashFile(exe.ExecutablePath) } };
                 if (exe.IsSigned && exe.CertValid)
                 {
-                    id.CertificateSubjects = new List<string>();
-                    if (exe.CertSubject is not null)
-                        id.CertificateSubjects.Add(exe.CertSubject);
+                    id.CertificatePublicKeySha256 = new List<string>();
+                    if (exe.CertPublicKeySha256 is not null)
+                        id.CertificatePublicKeySha256.Add(exe.CertPublicKeySha256);
                 }
                 var utf8bytes = SerializationHelper.Serialize(id);
                 txtAssocResult.Text = Encoding.UTF8.GetString(utf8bytes);

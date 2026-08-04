@@ -9,6 +9,7 @@ namespace pylorak.TinyWall
         private object ResponseSyncRoot { get { return this; } }
 
         public TwMessage Request { get; init; }
+        internal PipeClientIdentity? ClientIdentity { get; }
         public TwMessage Response
         {
             get
@@ -40,8 +41,13 @@ namespace pylorak.TinyWall
         }
 
         public TwRequest(TwMessage reqMsg)
+            : this(reqMsg, null)
+        { }
+
+        internal TwRequest(TwMessage reqMsg, PipeClientIdentity? clientIdentity)
         {
             Request = reqMsg;
+            ClientIdentity = clientIdentity;
         }
     }
 }

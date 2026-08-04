@@ -1,4 +1,5 @@
 ﻿using System;
+using System.Diagnostics;
 using System.IO.Pipes;
 using System.Security.Principal;
 using System.Threading;
@@ -6,15 +7,32 @@ using pylorak.Utilities;
 
 namespace pylorak.TinyWall
 {
-    internal delegate TwMessage PipeDataReceived(TwMessage req);
+    internal sealed class PipeClientIdentity
+    {
+        internal string UserSid { get; }
+        internal int SessionId { get; }
+        internal ulong ProcessId { get; }
+        internal string SecurityKey => $"{UserSid}:{SessionId}:{ProcessId}";
+        internal string RateLimitKey => $"{UserSid}:{SessionId}";
+
+        internal PipeClientIdentity(string userSid, int sessionId, ulong processId)
+        {
+            UserSid = userSid;
+            SessionId = sessionId;
+            ProcessId = processId;
+        }
+    }
+
+    internal delegate TwMessage PipeDataReceived(TwMessage req, PipeClientIdentity clientIdentity);
 
     internal class PipeServerEndpoint : Disposable
     {
-        private readonly Thread m_PipeWorkerThread;
+        private const int WorkerCount = 4;
+        private readonly Thread[] m_PipeWorkerThreads;
         private readonly PipeDataReceived m_RcvCallback;
         private readonly string m_PipeName;
 
-        private bool m_Run = true;
+        private volatile bool m_Run = true;
 
         protected override void Dispose(bool disposing)
         {
@@ -24,15 +42,21 @@ namespace pylorak.TinyWall
             m_Run = false;
 
             // Create a dummy connection so that worker thread gets out of the infinite WaitForConnection()
-            using (var npcs = new NamedPipeClientStream(m_PipeName))
+            for (int i = 0; i < m_PipeWorkerThreads.Length; ++i)
             {
-                npcs.Connect(500);
+                try
+                {
+                    using var npcs = new NamedPipeClientStream(m_PipeName);
+                    npcs.Connect(500);
+                }
+                catch { }
             }
 
             if (disposing)
             {
                 // Release managed resources
-                m_PipeWorkerThread.Join(TimeSpan.FromMilliseconds(1000));
+                foreach (Thread worker in m_PipeWorkerThreads)
+                    worker.Join(TimeSpan.FromMilliseconds(1000));
             }
 
             // Release unmanaged resources.
@@ -46,40 +70,55 @@ namespace pylorak.TinyWall
             m_RcvCallback = recvCallback;
             m_PipeName = serverPipeName;
 
-            m_PipeWorkerThread = new Thread(new ThreadStart(PipeServerWorker))
+            m_PipeWorkerThreads = new Thread[WorkerCount];
+            for (int i = 0; i < m_PipeWorkerThreads.Length; ++i)
             {
-                Name = "ServerPipeWorker",
-                IsBackground = true
-            };
-            m_PipeWorkerThread.Start();
+                m_PipeWorkerThreads[i] = new Thread(new ThreadStart(PipeServerWorker))
+                {
+                    Name = $"ServerPipeWorker-{i}",
+                    IsBackground = true
+                };
+                m_PipeWorkerThreads[i].Start();
+            }
         }
 
         private void PipeServerWorker()
         {
-            // Allow authenticated users access to the pipe
-            SecurityIdentifier AuthenticatedSID = new(WellKnownSidType.AuthenticatedUserSid, null);
-            PipeAccessRule par = new(AuthenticatedSID, PipeAccessRights.ReadWrite, System.Security.AccessControl.AccessControlType.Allow);
             PipeSecurity ps = new();
-            ps.AddAccessRule(par);
+#if DEBUG
+            SecurityIdentifier debugSid = WindowsIdentity.GetCurrent().User ?? throw new InvalidOperationException("Current process has no user SID.");
+            ps.SetOwner(debugSid);
+            ps.AddAccessRule(new PipeAccessRule(debugSid, PipeAccessRights.FullControl, System.Security.AccessControl.AccessControlType.Allow));
+#else
+            SecurityIdentifier systemSid = new(WellKnownSidType.LocalSystemSid, null);
+            SecurityIdentifier administratorsSid = new(WellKnownSidType.BuiltinAdministratorsSid, null);
+            SecurityIdentifier interactiveSid = new(WellKnownSidType.InteractiveSid, null);
+            SecurityIdentifier networkSid = new(WellKnownSidType.NetworkSid, null);
+            ps.SetOwner(systemSid);
+            ps.AddAccessRule(new PipeAccessRule(networkSid, PipeAccessRights.FullControl, System.Security.AccessControl.AccessControlType.Deny));
+            ps.AddAccessRule(new PipeAccessRule(systemSid, PipeAccessRights.FullControl, System.Security.AccessControl.AccessControlType.Allow));
+            ps.AddAccessRule(new PipeAccessRule(administratorsSid, PipeAccessRights.ReadWrite | PipeAccessRights.ReadPermissions, System.Security.AccessControl.AccessControlType.Allow));
+            ps.AddAccessRule(new PipeAccessRule(interactiveSid, PipeAccessRights.ReadWrite | PipeAccessRights.ReadPermissions, System.Security.AccessControl.AccessControlType.Allow));
+#endif
 
             while (m_Run)
             {
                 try
                 {
                     // Create pipe server
-                    using var pipeServer = new NamedPipeServerStream(m_PipeName, PipeDirection.InOut, 1, PipeTransmissionMode.Message, PipeOptions.WriteThrough, 2048 * 10, 2048 * 10, ps);
+                    using var pipeServer = new NamedPipeServerStream(m_PipeName, PipeDirection.InOut, WorkerCount, PipeTransmissionMode.Message, PipeOptions.WriteThrough, 2048 * 10, 2048 * 10, ps);
                     if (!pipeServer.IsConnected)
                     {
                         pipeServer.WaitForConnection();
                         pipeServer.ReadMode = PipeTransmissionMode.Message;
 
-                        if (!AuthAsServer(pipeServer))
+                        if (!AuthAsServer(pipeServer, out PipeClientIdentity? clientIdentity))
                             throw new InvalidOperationException("Client authentication failed.");
-                    }
 
-                    var req = SerializationHelper.DeserializeFromPipe<TwMessage>(pipeServer, 3000, TwMessageComError.Instance);
-                    var resp = m_RcvCallback(req);
-                    SerializationHelper.SerializeToPipe(pipeServer, resp);
+                        var req = SerializationHelper.DeserializeFromPipe<TwMessage>(pipeServer, 3000, TwMessageComError.Instance);
+                        var resp = m_RcvCallback(req, clientIdentity!);
+                        SerializationHelper.SerializeToPipe(pipeServer, resp);
+                    }
                 }
                 catch
                 {
@@ -88,16 +127,30 @@ namespace pylorak.TinyWall
             } //while
         }
 
-        private static bool AuthAsServer(PipeStream stream)
+        private static bool AuthAsServer(NamedPipeServerStream stream, out PipeClientIdentity? clientIdentity)
         {
+            clientIdentity = null;
 #if !DEBUG
             if (!Utils.SafeNativeMethods.GetNamedPipeClientProcessId(stream.SafePipeHandle.DangerousGetHandle(), out ulong clientPid))
                 return false;
 
             string clientFilePath = Utils.GetPathOfProcess((uint)clientPid);
 
-            return clientFilePath.Equals(pylorak.Windows.ProcessManager.ExecutablePath, StringComparison.OrdinalIgnoreCase);
+            if (!clientFilePath.Equals(pylorak.Windows.ProcessManager.ExecutablePath, StringComparison.OrdinalIgnoreCase))
+                return false;
+
+            WindowsIdentity? identity = null;
+            stream.RunAsClient(() => identity = WindowsIdentity.GetCurrent(true));
+            if (identity?.User is null || !identity.IsAuthenticated)
+                return false;
+
+            using Process process = Process.GetProcessById((int)clientPid);
+            clientIdentity = new PipeClientIdentity(identity.User.Value, process.SessionId, clientPid);
+            return true;
 #else
+            using WindowsIdentity identity = WindowsIdentity.GetCurrent();
+            using Process process = Process.GetCurrentProcess();
+            clientIdentity = new PipeClientIdentity(identity.User?.Value ?? "DEBUG", process.SessionId, (ulong)process.Id);
             return true;
 #endif
         }

@@ -21,6 +21,8 @@
 
 /TinyWall/obj/
 /TinyWall/bin/
+/SecurityTests/obj/
+/SecurityTests/bin/
 
 /Microsoft.Samples/obj/
 /Microsoft.Samples/bin/

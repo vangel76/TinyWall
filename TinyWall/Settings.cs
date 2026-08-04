@@ -138,18 +138,6 @@ namespace pylorak.TinyWall
     {
         internal static string PasswordFilePath { get; } = Path.Combine(Utils.AppDataPath, "pwd");
 
-        private static bool _Locked;
-
-        internal static bool Locked
-        {
-            get { return _Locked && HasPassword; }
-            set
-            {
-                if (value && HasPassword)
-                    _Locked = true;
-            }
-        }
-
         internal static void SetPass(string password)
         {
             // Construct file path
@@ -161,26 +149,35 @@ namespace pylorak.TinyWall
             else
             {
                 using var fileUpdater = new AtomicFileUpdater(PasswordFilePath);
-                string salt = Utils.RandomString(8);
-                string hash = Pbkdf2.GetHashForStorage(password, salt, 150000, 16);
+                string hash = Pbkdf2.GetHashForStorage(password);
                 File.WriteAllText(fileUpdater.TemporaryFilePath, hash, Encoding.UTF8);
                 fileUpdater.Commit();
+                FileSystemHardening.ApplyPrivateFileAclIfPresent(PasswordFilePath);
             }
         }
 
-        internal static bool Unlock(string password)
+        internal static bool Verify(string password, out bool needsUpgrade)
         {
+            needsUpgrade = false;
             if (!HasPassword)
                 return true;
 
             try
             {
                 string storedHash = System.IO.File.ReadAllText(PasswordFilePath, System.Text.Encoding.UTF8);
-                _Locked = !Pbkdf2.CompareHash(storedHash, password);
+                if (Pbkdf2.CompareHash(storedHash, password, out needsUpgrade))
+                    return true;
+
+                // Legacy TinyWall stored PBKDF2(SHA256(plain password)).
+                if (Pbkdf2.CompareLegacyHash(storedHash, Hasher.HashString(password)))
+                {
+                    needsUpgrade = true;
+                    return true;
+                }
             }
             catch { }
 
-            return !_Locked;
+            return false;
         }
 
         internal static bool HasPassword

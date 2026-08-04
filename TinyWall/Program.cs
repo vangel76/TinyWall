@@ -73,6 +73,7 @@ namespace pylorak.TinyWall
         [STAThread]
         static int Main(string[] args)
         {
+            Utils.HardenDllSearchPath();
             HierarchicalStopwatch.Enable = File.Exists(Path.Combine(Utils.AppDataPath, "enable-timings"));
             HierarchicalStopwatch.LogFileBase = Path.Combine(Utils.AppDataPath, @"logs\timings");
 

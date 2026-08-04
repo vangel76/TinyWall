@@ -31,10 +31,16 @@ namespace pylorak.TinyWall.DatabaseClasses
         [DataMember(EmitDefaultValue = false)]
         public List<string>? CertificateSubjects { get; set; }
 
+        [DataMember(EmitDefaultValue = false)]
+        public List<string>? CertificatePublicKeySha256 { get; set; }
+
         // List of possible hash strings.
         // If the array has more than one items, only one needs to apply.
         [DataMember(EmitDefaultValue = false)]
         public List<string>? AllowedSha1 { get; set; }
+
+        [DataMember(EmitDefaultValue = false)]
+        public List<string>? AllowedSha256 { get; set; }
 
         public FirewallExceptionV3 InstantiateException(ExceptionSubject withSubject)
         {
@@ -163,7 +169,26 @@ namespace pylorak.TinyWall.DatabaseClasses
                 }
                 */
 
-                // Do we have an SHA1 match? Either one of the listed hashes in this instance is sufficient.
+                if ((this.AllowedSha256 != null) && (this.AllowedSha256.Count > 0))
+                {
+                    string sha256 = Hasher.HashFile(testee.ExecutablePath);
+                    for (int i = 0; i < this.AllowedSha256.Count; ++i)
+                    {
+                        if (string.Equals(AllowedSha256[i], sha256, StringComparison.OrdinalIgnoreCase))
+                            return true;
+                    }
+                }
+
+                if ((this.CertificatePublicKeySha256 != null) && (this.CertificatePublicKeySha256.Count > 0) && testee.IsSigned && testee.CertValid)
+                {
+                    for (int i = 0; i < this.CertificatePublicKeySha256.Count; ++i)
+                    {
+                        if (string.Equals(CertificatePublicKeySha256[i], testee.CertPublicKeySha256, StringComparison.OrdinalIgnoreCase))
+                            return true;
+                    }
+                }
+
+                // Legacy database compatibility. New entries use SHA-256/public-key pins above.
                 if ((this.AllowedSha1 != null) && (this.AllowedSha1.Count > 0))
                 {
                     for (int i = 0; i < this.AllowedSha1.Count; ++i)
@@ -187,7 +212,10 @@ namespace pylorak.TinyWall.DatabaseClasses
                     }
                 }
 
-                if ((this.AllowedSha1 == null) && (this.CertificateSubjects == null))
+                if ((this.AllowedSha256 == null) &&
+                    (this.CertificatePublicKeySha256 == null) &&
+                    (this.AllowedSha1 == null) &&
+                    (this.CertificateSubjects == null))
                     return true;
             }
 

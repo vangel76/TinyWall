@@ -916,7 +916,7 @@ namespace pylorak.TinyWall
                     {
                         // If the new password is empty, we do not hash it because an empty password
                         // is a special value signalizing the non-existence of a password.
-                        MessageType resp = GlobalInstances.Controller.SetPassphrase(string.IsNullOrEmpty(newPassword) ? string.Empty : Hasher.HashString(newPassword));
+                        MessageType resp = GlobalInstances.Controller.SetPassphrase(newPassword);
                         if (resp != MessageType.SET_PASSPHRASE)
                         {
                             // Only display a popup for setting the password if it did not succeed
@@ -1093,7 +1093,7 @@ namespace pylorak.TinyWall
             pf.Activate();
             if (pf.ShowDialog() == DialogResult.OK)
             {
-                MessageType resp = GlobalInstances.Controller.TryUnlockServer(pf.PassHash);
+                MessageType resp = GlobalInstances.Controller.TryUnlockServer(pf.Password);
                 switch (resp)
                 {
                     case MessageType.UNLOCK:

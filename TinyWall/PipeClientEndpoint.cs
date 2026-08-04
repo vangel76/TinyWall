@@ -1,6 +1,7 @@
 ﻿using System;
 using System.Collections.Concurrent;
 using System.IO.Pipes;
+using System.Security.Principal;
 using System.Threading;
 using pylorak.Utilities;
 
@@ -47,6 +48,9 @@ namespace pylorak.TinyWall
                 pipeClient.Connect(1000);
                 pipeClient.ReadMode = PipeTransmissionMode.Message;
 
+                if (!AuthServer(pipeClient))
+                    throw new InvalidOperationException("Server authentication failed.");
+
                 // Send command
                 SerializationHelper.SerializeToPipe<TwMessage>(pipeClient, msg);
 
@@ -57,6 +61,22 @@ namespace pylorak.TinyWall
             {
                 return TwMessageComError.Instance;
             }
+        }
+
+        private static bool AuthServer(NamedPipeClientStream pipeClient)
+        {
+#if !DEBUG
+            SecurityIdentifier expectedOwner = new(WellKnownSidType.LocalSystemSid, null);
+            if (pipeClient.GetAccessControl().GetOwner(typeof(SecurityIdentifier)) is not SecurityIdentifier owner || !owner.Equals(expectedOwner))
+                return false;
+            if (!Utils.SafeNativeMethods.GetNamedPipeServerProcessId(pipeClient.SafePipeHandle.DangerousGetHandle(), out ulong serverPid))
+                return false;
+
+            string serverFilePath = Utils.GetPathOfProcess((uint)serverPid);
+            return serverFilePath.Equals(pylorak.Windows.ProcessManager.ExecutablePath, StringComparison.OrdinalIgnoreCase);
+#else
+            return true;
+#endif
         }
 
         public TwRequest QueueMessage(TwMessage msg)

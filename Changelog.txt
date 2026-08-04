@@ -1,6 +1,16 @@
 TinyWall Changelog
 ---------------------
 
+3.6.0 - Security hardening release (04.08.2026.)
+- Make WFP policy installation atomic and fail closed
+- Validate and protect service configuration with DPAPI
+- Harden local named-pipe authentication, authorization, and message limits
+- Upgrade password storage to PBKDF2-HMAC-SHA256 with automatic legacy migration
+- Protect machine data with explicit ACLs and reparse-point checks
+- Pin executable exceptions to SHA-256 or verified publisher identities
+- Add security regression tests, dependency auditing, and optional release signing
+- Keep online updates and built-in blocklists disabled in this fork
+
 3.5.1 - Important update (07.06.2026.)
 - Add dark mode support for GUI
 - Add support for Windows on ARM devices

@@ -50,6 +50,24 @@ namespace pylorak.TinyWall
 #endif
         }
 
+        private static bool IsServiceInstalled()
+        {
+#if !DEBUG
+            try
+            {
+                using var sc = new ServiceController(TinyWallService.SERVICE_NAME);
+                _ = sc.Status;
+                return true;
+            }
+            catch (InvalidOperationException)
+            {
+                return false;
+            }
+#else
+            return true;
+#endif
+        }
+
         internal static bool EnsureServiceInstalledAndRunning(string logContext, bool installing)
         {
             if (TinyWallDoctor.IsServiceRunning(logContext, installing))
@@ -57,14 +75,18 @@ namespace pylorak.TinyWall
 
             if (Utils.RunningAsAdmin())
             {
-                // Run installers
-                try
+                // Install only when the service is missing. Repairs and interrupted
+                // upgrades can leave a valid, stopped service behind.
+                if (!IsServiceInstalled())
                 {
-                    ManagedInstallerClass.InstallHelper(new string[] { "/i", Utils.ExecutablePath });
-                }
-                catch(Exception e)
-                {
-                    Utils.LogException(e, logContext);
+                    try
+                    {
+                        ManagedInstallerClass.InstallHelper(new string[] { "/i", Utils.ExecutablePath });
+                    }
+                    catch(Exception e)
+                    {
+                        Utils.LogException(e, logContext);
+                    }
                 }
 
                 // Ensure dependencies
@@ -77,7 +99,7 @@ namespace pylorak.TinyWall
                     if (sc.Status == ServiceControllerStatus.Stopped)
                     {
                         sc.Start();
-                        sc.WaitForStatus(ServiceControllerStatus.Running, System.TimeSpan.FromSeconds(15));
+                        sc.WaitForStatus(ServiceControllerStatus.Running, System.TimeSpan.FromSeconds(60));
                     }
                 }
                 catch (Exception e)
@@ -146,7 +168,7 @@ namespace pylorak.TinyWall
                         pf.Activate();
                         if (pf.ShowDialog() == System.Windows.Forms.DialogResult.OK)
                         {
-                            twController.TryUnlockServer(pf.PassHash);
+                            twController.TryUnlockServer(pf.Password);
                         }
                         else
                             return -1;
@@ -155,7 +177,7 @@ namespace pylorak.TinyWall
                     // Stop server
                     twController.RequestServerStop();
                     DateTime startTs = DateTime.Now;
-                    while (!IsServiceStopped() && ((DateTime.Now - startTs) < TimeSpan.FromSeconds(15)))
+                    while (!IsServiceStopped() && ((DateTime.Now - startTs) < TimeSpan.FromSeconds(60)))
                         System.Threading.Thread.Sleep(200);
                     if (!IsServiceStopped())
                     {

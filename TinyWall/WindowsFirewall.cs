@@ -22,8 +22,6 @@ namespace pylorak.TinyWall
 
         public WindowsFirewall()
         {
-            DisableMpsSvc();
-
             try
             {
                 WFEventWatcher = new EventLogWatcher("Microsoft-Windows-Windows Firewall With Advanced Security/Firewall");
@@ -85,7 +83,14 @@ namespace pylorak.TinyWall
                 e.EventRecord?.Dispose();
             }
 
-            DisableMpsSvc();
+            try
+            {
+                ActivateCompatibilityRules();
+            }
+            catch (Exception ex)
+            {
+                Utils.LogException(ex, Utils.LOG_ID_SERVICE);
+            }
         }
 
         protected override void Dispose(bool disposing)
@@ -135,30 +140,26 @@ namespace pylorak.TinyWall
                 pol.NotificationsDisabled[NET_FW_PROFILE_TYPE2_.NET_FW_PROFILE2_DOMAIN] = disable;
         }
 
-        private static void DisableMpsSvc()
+        internal static void ActivateCompatibilityRules()
         {
-            try
+            INetFwPolicy2 fwPolicy2 = GetFwPolicy2();
+
+            // Disable Windows Firewall notifications
+            MpsNotificationsDisable(fwPolicy2, true);
+
+            // Add new rules
+            string newRuleId = $"TinyWall Compat [{Utils.RandomString(6)}]";
+            fwPolicy2.Rules.Add(CreateFwRule(newRuleId, NET_FW_ACTION_.NET_FW_ACTION_ALLOW, NET_FW_RULE_DIRECTION_.NET_FW_RULE_DIR_IN));
+            fwPolicy2.Rules.Add(CreateFwRule(newRuleId, NET_FW_ACTION_.NET_FW_ACTION_ALLOW, NET_FW_RULE_DIRECTION_.NET_FW_RULE_DIR_OUT));
+
+            // Remove earlier rules
+            INetFwRules rules = fwPolicy2.Rules;
+            foreach (INetFwRule rule in rules)
             {
-                INetFwPolicy2 fwPolicy2 = GetFwPolicy2();
-
-                // Disable Windows Firewall notifications
-                MpsNotificationsDisable(fwPolicy2, true);
-
-                // Add new rules
-                string newRuleId = $"TinyWall Compat [{Utils.RandomString(6)}]";
-                fwPolicy2.Rules.Add(CreateFwRule(newRuleId, NET_FW_ACTION_.NET_FW_ACTION_ALLOW, NET_FW_RULE_DIRECTION_.NET_FW_RULE_DIR_IN));
-                fwPolicy2.Rules.Add(CreateFwRule(newRuleId, NET_FW_ACTION_.NET_FW_ACTION_ALLOW, NET_FW_RULE_DIRECTION_.NET_FW_RULE_DIR_OUT));
-
-                // Remove earlier rules
-                INetFwRules rules = fwPolicy2.Rules;
-                foreach (INetFwRule rule in rules)
-                {
-                    string ruleName = rule.Name;
-                    if (!string.IsNullOrEmpty(ruleName) && ruleName.Contains("TinyWall") && (ruleName != newRuleId))
-                        rules.Remove(rule.Name);
-                }
+                string ruleName = rule.Name;
+                if (!string.IsNullOrEmpty(ruleName) && ruleName.Contains("TinyWall") && (ruleName != newRuleId))
+                    rules.Remove(rule.Name);
             }
-            catch { }
         }
 
         private static void RestoreMpsSvc()

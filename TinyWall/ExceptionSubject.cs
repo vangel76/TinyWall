@@ -187,6 +187,12 @@ namespace pylorak.TinyWall
         [DataMember(EmitDefaultValue = false)]
         public string ExecutablePath { get; private set; }
 
+        [DataMember(EmitDefaultValue = false)]
+        public string? ExpectedSha256 { get; private set; }
+
+        [DataMember(EmitDefaultValue = false)]
+        public string? ExpectedPublisherKeySha256 { get; private set; }
+
         [JsonIgnore]
         public string ExecutableName
         {
@@ -194,9 +200,11 @@ namespace pylorak.TinyWall
         }
 
         [JsonConstructor]
-        public ExecutableSubject(string executablePath)
+        public ExecutableSubject(string executablePath, string? expectedSha256 = null, string? expectedPublisherKeySha256 = null)
         {
             this.ExecutablePath = executablePath;
+            ExpectedSha256 = expectedSha256;
+            ExpectedPublisherKeySha256 = expectedPublisherKeySha256;
         }
 
         private string? _HashSha1;
@@ -208,6 +216,61 @@ namespace pylorak.TinyWall
                 _HashSha1 ??= Hasher.HashFileSha1(this.ExecutablePath);
                 return _HashSha1;
             }
+        }
+
+        private string? _CertPublicKeySha256;
+        [JsonIgnore]
+        public string? CertPublicKeySha256
+        {
+            get
+            {
+                if (_CertPublicKeySha256 is null)
+                {
+                    try
+                    {
+                        using var cert = new X509Certificate2(X509Certificate.CreateFromSignedFile(this.ExecutablePath));
+                        _CertPublicKeySha256 = Hasher.HashBytes(cert.GetPublicKey());
+                    }
+                    catch { }
+                }
+                return _CertPublicKeySha256;
+            }
+        }
+
+        public bool CaptureCurrentIdentity()
+        {
+            if (!string.IsNullOrEmpty(ExpectedSha256) || !string.IsNullOrEmpty(ExpectedPublisherKeySha256))
+                return false;
+
+            string resolvedPath = ResolvePath(ExecutablePath);
+            if (!System.IO.File.Exists(resolvedPath))
+                return false;
+
+            var resolved = new ExecutableSubject(resolvedPath);
+            if (resolved.IsSigned && resolved.CertValid && !string.IsNullOrEmpty(resolved.CertPublicKeySha256))
+                ExpectedPublisherKeySha256 = resolved.CertPublicKeySha256;
+            else
+                ExpectedSha256 = Hasher.HashFile(resolvedPath);
+            return true;
+        }
+
+        public bool MatchesCapturedIdentity()
+        {
+            if (string.IsNullOrEmpty(ExpectedSha256) && string.IsNullOrEmpty(ExpectedPublisherKeySha256))
+                return true;
+
+            string resolvedPath = ResolvePath(ExecutablePath);
+            if (!System.IO.File.Exists(resolvedPath))
+                return false;
+
+            if (!string.IsNullOrEmpty(ExpectedPublisherKeySha256))
+            {
+                var resolved = new ExecutableSubject(resolvedPath);
+                return resolved.IsSigned && resolved.CertValid &&
+                       string.Equals(ExpectedPublisherKeySha256, resolved.CertPublicKeySha256, StringComparison.OrdinalIgnoreCase);
+            }
+
+            return string.Equals(ExpectedSha256, Hasher.HashFile(resolvedPath), StringComparison.OrdinalIgnoreCase);
         }
 
         private string? _CertSubject;
@@ -277,7 +340,7 @@ namespace pylorak.TinyWall
 
         public virtual ExecutableSubject ToResolved()
         {
-            return new ExecutableSubject(ResolvePath(ExecutablePath));
+            return new ExecutableSubject(ResolvePath(ExecutablePath), ExpectedSha256, ExpectedPublisherKeySha256);
         }
 
         public override bool Equals(ExceptionSubject other)
@@ -329,8 +392,8 @@ namespace pylorak.TinyWall
         public string ServiceName { get; private set; }
 
         [JsonConstructor]
-        public ServiceSubject(string executablePath, string serviceName) :
-            base(executablePath)
+        public ServiceSubject(string executablePath, string serviceName, string? expectedSha256 = null, string? expectedPublisherKeySha256 = null) :
+            base(executablePath, expectedSha256, expectedPublisherKeySha256)
         {
             if (string.IsNullOrEmpty(serviceName))
                 throw new ArgumentException($"Argument {nameof(serviceName)} may not be null or empty.");
@@ -340,7 +403,7 @@ namespace pylorak.TinyWall
 
         public override ExecutableSubject ToResolved()
         {
-            return new ServiceSubject(ResolvePath(ExecutablePath), ServiceName);
+            return new ServiceSubject(ResolvePath(ExecutablePath), ServiceName, ExpectedSha256, ExpectedPublisherKeySha256);
         }
 
         public override bool Equals(ExceptionSubject other)

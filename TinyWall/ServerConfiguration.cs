@@ -68,6 +68,12 @@ namespace pylorak.TinyWall
 
         public void AddExceptions(List<FirewallExceptionV3> newList)
         {
+            foreach (FirewallExceptionV3 exception in newList)
+            {
+                if (exception.Subject is ExecutableSubject executable)
+                    executable.CaptureCurrentIdentity();
+            }
+
             var oldList = new List<FirewallExceptionV3>(AppExceptions);
 
             foreach (var oldEx in oldList)
@@ -142,6 +148,11 @@ namespace pylorak.TinyWall
     [DataContract(Namespace = "TinyWall")]
     public sealed class ServerConfiguration : ISerializable<ServerConfiguration>
     {
+        private const int MaxProfiles = 64;
+        private const int MaxExceptionsPerProfile = 4096;
+        private const int MaxSpecialExceptionsPerProfile = 512;
+        private const int MaxNameLength = 256;
+
         public int ConfigVersion { get; set; } = 1;
 
         // Machine settings
@@ -213,14 +224,41 @@ namespace pylorak.TinyWall
 
         public void Save(string filePath)
         {
-            string key = Hasher.HashString(ENC_SALT).Substring(0, 16);
-            SerializationHelper.SerializeToEncryptedFile(this, filePath, key, ENC_IV);
+            SerializationHelper.SerializeToProtectedFile(this, filePath);
+            FileSystemHardening.ApplyPrivateFileAclIfPresent(filePath);
+        }
+
+        internal bool CaptureExecutableIdentities()
+        {
+            bool changed = false;
+            foreach (ServerProfileConfiguration profile in Profiles)
+            {
+                foreach (FirewallExceptionV3 exception in profile.AppExceptions)
+                {
+                    if (exception.Subject is ExecutableSubject executable)
+                        changed |= executable.CaptureCurrentIdentity();
+                }
+            }
+            return changed;
         }
 
         public static ServerConfiguration Load(string filePath)
         {
-            string key = Hasher.HashString(ENC_SALT).Substring(0, 16);
-            return SerializationHelper.DeserializeFromEncryptedFile(filePath, key, ENC_IV, new ServerConfiguration());
+            const long MaxConfigurationFileBytes = 4L * 1024 * 1024;
+            if (new FileInfo(filePath).Length > MaxConfigurationFileBytes)
+                throw new InvalidDataException("Configuration file is too large.");
+            try
+            {
+                return SerializationHelper.DeserializeFromProtectedFile(filePath, new ServerConfiguration());
+            }
+            catch
+            {
+                // One-time migration from TinyWall's legacy fixed-key AES-CBC format.
+                string key = Hasher.HashString(ENC_SALT).Substring(0, 16);
+                ServerConfiguration migrated = SerializationHelper.DeserializeFromEncryptedFile(filePath, key, ENC_IV, new ServerConfiguration());
+                migrated.Save(filePath);
+                return migrated;
+            }
         }
 
         public void Normalize()
@@ -229,6 +267,51 @@ namespace pylorak.TinyWall
             {
                 profile.Normalize();
             }
+        }
+
+        internal void ValidateForService()
+        {
+            if (!TinyWallServer.IsSafeStartupMode(StartupMode))
+                throw new InvalidDataException($"Invalid startup firewall mode: {StartupMode}.");
+            if (Blocklists is null)
+                throw new InvalidDataException("Blocklist settings are missing.");
+            if (Profiles is null || Profiles.Count == 0 || Profiles.Count > MaxProfiles)
+                throw new InvalidDataException("Invalid profile count.");
+            if (string.IsNullOrWhiteSpace(ActiveProfileName) || ActiveProfileName.Length > MaxNameLength)
+                throw new InvalidDataException("Invalid active profile name.");
+
+            bool activeProfileFound = false;
+            var profileNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (ServerProfileConfiguration profile in Profiles)
+            {
+                if (profile is null || string.IsNullOrWhiteSpace(profile.ProfileName) || profile.ProfileName.Length > MaxNameLength)
+                    throw new InvalidDataException("Invalid profile name.");
+                if (!profileNames.Add(profile.ProfileName))
+                    throw new InvalidDataException("Duplicate profile name.");
+                if (profile.ProfileName.Equals(ActiveProfileName, StringComparison.OrdinalIgnoreCase))
+                    activeProfileFound = true;
+                if (profile.SpecialExceptions is null || profile.SpecialExceptions.Count > MaxSpecialExceptionsPerProfile)
+                    throw new InvalidDataException("Invalid special-exception count.");
+                if (profile.AppExceptions is null || profile.AppExceptions.Count > MaxExceptionsPerProfile)
+                    throw new InvalidDataException("Invalid application-exception count.");
+
+                foreach (string specialException in profile.SpecialExceptions)
+                {
+                    if (string.IsNullOrWhiteSpace(specialException) || specialException.Length > MaxNameLength)
+                        throw new InvalidDataException("Invalid special-exception name.");
+                }
+
+                foreach (FirewallExceptionV3 exception in profile.AppExceptions)
+                {
+                    if (exception is null || exception.Subject is null || exception.Policy is null)
+                        throw new InvalidDataException("Invalid application exception.");
+                    if (!Enum.IsDefined(typeof(AppExceptionTimer), exception.Timer) || exception.Timer == AppExceptionTimer.Invalid)
+                        throw new InvalidDataException("Invalid application-exception timer.");
+                }
+            }
+
+            if (!activeProfileFound)
+                throw new InvalidDataException("Active profile does not exist.");
         }
 
         public JsonTypeInfo<ServerConfiguration> GetJsonTypeInfo()

@@ -26,10 +26,15 @@ The fork exists to carry a small set of changes from a security review of 3.5.1 
 - **Update path** — the downloaded installer was executed with no hash and no signature check. It is now verified by hash (when the descriptor supplies one), by Authenticode, and against the publisher of the running executable; descriptor download URLs are constrained to HTTPS on the update host.
 - **Password salt** — generated with `RandomNumberGenerator` instead of a clock-seeded `System.Random`.
 - **Online updates are disabled entirely** in this fork (`UpdateChecker.UpdatesEnabled`). These binaries are not signed by the upstream publisher, so pulling updates from tinywall.pados.hu would replace this build with the upstream one. Update by rebuilding from source.
+- **Fail-closed WFP updates** — filter construction/registration errors now abort the atomic transaction, mandatory default-deny rules are checked, installed persistent filter identities are monitored, and Microsoft Firewall compatibility rules are activated only after WFP succeeds.
+- **Validated, protected configuration** — modes and collection sizes are validated before use; settings apply with rollback; machine configuration uses DPAPI instead of fixed-key AES-CBC.
+- **Local control-channel hardening** — named-pipe peers authenticate both directions, remote/non-interactive callers are denied, commands use an explicit allowlist, messages are size-limited, and password unlock state is scoped to one process/session with rate limiting.
+- **Machine-data and application identity hardening** — ProgramData ACLs are repaired at service start, reparse points are rejected, and executable exceptions pin a valid publisher key or SHA-256 file identity.
+- **Security regression tests and release checks** — CI audits NuGet packages, runs security tests, pins WiX, emits a dependency manifest, fixes MSI artifact naming, and optionally signs EXE/MSI artifacts.
 
 The first four are upstream-suitable and are being offered upstream. The update-disable commit is fork-only.
 
-Builds from this fork are **unsigned**, so Windows will report an unknown publisher on install. If you fork this in turn and distribute binaries, please follow the upstream request below and pick a name dissimilar to "TinyWall".
+Local builds remain unsigned unless you sign them. CI signs Release EXE/MSI artifacts when repository secrets `SIGNING_CERT_BASE64` and `SIGNING_CERT_PASSWORD` contain a code-signing PFX and its password. If you fork this in turn and distribute binaries, please follow the upstream request below and pick a name dissimilar to "TinyWall".
 
 See [CLAUDE.md](CLAUDE.md) for build and architecture notes.
 
@@ -45,6 +50,14 @@ See [CLAUDE.md](CLAUDE.md) for build and architecture notes.
 
 1. Open the solution file in Visual Studio and compile the `TinyWall` project. The other projects referenced inside the solution need not be built separately as they will be statically compiled into the application.
 1. Done.
+
+Run security regression tests with:
+
+```powershell
+dotnet restore SecurityTests\TinyWall.SecurityTests.csproj
+& $msbuild SecurityTests\TinyWall.SecurityTests.csproj /p:Configuration=Release /p:RestorePackages=false
+& SecurityTests\bin\Release\TinyWall.SecurityTests.exe
+```
 
 ### To update/build build the database of known applications
 

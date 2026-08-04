@@ -24,6 +24,12 @@ namespace pylorak.TinyWall
             return Utils.HexEncode(hasher.ComputeHash(Encoding.UTF8.GetBytes(text)));
         }
 
+        public static string HashBytes(byte[] bytes)
+        {
+            using SHA256Cng hasher = new();
+            return Utils.HexEncode(hasher.ComputeHash(bytes));
+        }
+
         public static string HashFileSha1(string filePath)
         {
             using FileStream fs = new(filePath, FileMode.Open, FileAccess.Read);

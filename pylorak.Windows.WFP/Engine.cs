@@ -230,43 +230,55 @@ namespace pylorak.Windows.WFP
             return new FilterKeyEnumerator(this, template, providerGuidHandle);
         }
 
-        public Guid RegisterProvider(ref Interop.FWPM_PROVIDER0 provider)
+        public Guid RegisterProvider(ref Interop.FWPM_PROVIDER0 provider, byte[]? securityDescriptor = null)
         {
             if (Guid.Empty == provider.providerKey)
                 provider.providerKey = Guid.NewGuid();
 
-            uint error = NativeMethods.FwpmProviderAdd0(_nativeEngineHandle, ref provider, IntPtr.Zero);
+            using var securityDescriptorHandle = CopySecurityDescriptor(securityDescriptor);
+            uint error = NativeMethods.FwpmProviderAdd0(_nativeEngineHandle, ref provider, securityDescriptorHandle?.DangerousGetHandle() ?? IntPtr.Zero);
             if (0 != error)
                 throw new WfpException(error, "FwpmProviderAdd0");
 
             return provider.providerKey;
         }
 
-        public Guid RegisterSublayer(Sublayer sublayer)
+        public Guid RegisterSublayer(Sublayer sublayer, byte[]? securityDescriptor = null)
         {
             if (Guid.Empty == sublayer.SublayerKey)
                 sublayer.SublayerKey = Guid.NewGuid();
 
             var nativeStruct = sublayer.Marshal();
 
-            uint error = NativeMethods.FwpmSubLayerAdd0(_nativeEngineHandle, ref nativeStruct, IntPtr.Zero);
+            using var securityDescriptorHandle = CopySecurityDescriptor(securityDescriptor);
+            uint error = NativeMethods.FwpmSubLayerAdd0(_nativeEngineHandle, ref nativeStruct, securityDescriptorHandle?.DangerousGetHandle() ?? IntPtr.Zero);
             if (0 != error)
                 throw new WfpException(error, "FwpmSubLayerAdd0");
 
             return sublayer.SublayerKey;
         }
 
-        public void RegisterFilter(Filter filter)
+        public void RegisterFilter(Filter filter, byte[]? securityDescriptor = null)
         {
             if (Guid.Empty == filter.FilterKey)
                 filter.FilterKey = Guid.NewGuid();
 
             var nf = filter.Prepare();
-            uint err = NativeMethods.FwpmFilterAdd0(_nativeEngineHandle, ref nf, IntPtr.Zero, out ulong id);
+            using var securityDescriptorHandle = CopySecurityDescriptor(securityDescriptor);
+            uint err = NativeMethods.FwpmFilterAdd0(_nativeEngineHandle, ref nf, securityDescriptorHandle?.DangerousGetHandle() ?? IntPtr.Zero, out ulong id);
             if (0 != err)
                 throw new WfpException(err, "FwpmFilterAdd0");
 
             filter.FilterId = id;
+        }
+
+        private static SafeHGlobalHandle? CopySecurityDescriptor(byte[]? securityDescriptor)
+        {
+            if (securityDescriptor is null || securityDescriptor.Length == 0)
+                return null;
+            var handle = SafeHGlobalHandle.Alloc(securityDescriptor.Length);
+            Marshal.Copy(securityDescriptor, 0, handle.DangerousGetHandle(), securityDescriptor.Length);
+            return handle;
         }
 
         public void UnregisterProvider(Guid providerKey)
